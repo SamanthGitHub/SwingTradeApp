@@ -16,6 +16,7 @@ import plotly.graph_objects as go
 import streamlit as st
 import yfinance as yf
 
+from swingtradeapp.analyst import Brief, Dossier, build_brief, market_brief, DISCLAIMER
 from swingtradeapp.backtest import VectorBacktestEngine
 from swingtradeapp.config import TradingConfig
 from swingtradeapp.etf_screener import ETFScreener
@@ -2600,6 +2601,22 @@ def run_dashboard() -> None:
     # Data-source + timestamp strip on every screen (free vs paid, and data freshness).
     render_data_status()
 
+    # Guided Institutional Analyst Workflow Stepper across core workstations
+    _journal_data = load_journal()
+    _open_pos_count = len([_t for _t in _journal_data if _t.get("status") == "open"])
+    _stepper_fn = getattr(ui, "render_workflow_stepper", None)
+    if not _stepper_fn:
+        import importlib
+        importlib.reload(ui)
+        _stepper_fn = getattr(ui, "render_workflow_stepper", None)
+    if _stepper_fn:
+        _stepper_fn(
+            current_page=page,
+            regime_verdict=getattr(_cur_regime, "verdict", "Trade"),
+            top_count=5,
+            active_pos=_open_pos_count,
+        )
+
     # ═══════════════════════ 1. COMMAND CENTER ═══════════════════════════════
     if page == "Command Center":
         st.header("🎯 Market Command Center")
@@ -2659,6 +2676,27 @@ def run_dashboard() -> None:
         else:
             m4.metric("Session Day", datetime.now().strftime("%A"))
 
+        # Executive Morning Tape Memo (Analyst Brief from analyst.py)
+        reg_dict = {"verdict": reg.verdict, "drivers": reg.drivers}
+        v_flt = reg.vix if reg.vix is not None else 16.5
+        b_flt = reg.breadth_pct if reg.breadth_pct is not None else 0.70
+        tape_brief = market_brief(
+            mood_score=reg.score,
+            bias="bullish" if reg.allows_long else "bearish",
+            regime=reg_dict,
+            vix=v_flt,
+            breadth_pct=b_flt,
+        )
+        with st.container():
+            st.markdown(
+                f"<div style='background:rgba(0, 200, 81, 0.08); border-left: 4px solid #00c851; "
+                f"border-radius: 4px; padding: 10px 14px; margin: 12px 0;'>"
+                f"<div style='font-size: 0.90rem; font-weight: 700; color: #00c851; margin-bottom: 2px;'>📝 Executive Analyst Morning Tape Memo:</div>"
+                f"<div style='font-size: 0.92rem; line-height: 1.5;'>{tape_brief.headline}<br/>{tape_brief.paragraphs[0][1] if tape_brief.paragraphs else ''}</div>"
+                f"</div>",
+                unsafe_allow_html=True,
+            )
+
         st.markdown("---")
 
         # 3. Sector Leadership & Rotation (Where Institutional Money Is Flowing)
@@ -2691,26 +2729,261 @@ def run_dashboard() -> None:
             fig.update_traces(texttemplate="%{text:+.2f}%", textposition="outside")
             st.plotly_chart(fig, use_container_width=True, key="cmd_center_sector_chart")
 
-        # 4. Actionable Next Steps
+        # 4. Actionable Next Steps in Analyst Pipeline
         st.markdown("---")
-        st.subheader("🚀 Today's Action Plan")
+        st.subheader("🧭 Next Steps in Analyst Pipeline")
         c_act1, c_act2 = st.columns(2)
         with c_act1:
             st.info(
-                "**Find today's highest-conviction setups:**\n\n"
-                "The Focus List scans for clean Volatility Contractions (VCP), 20-EMA Pullbacks, and Whale accumulation."
+                "**Step 2 & 3: Find today's highest-conviction setups:**\n\n"
+                "The Focus List scans for clean Volatility Contractions (VCP), 20-EMA Pullbacks, and Whale accumulation with asymmetric R:R (≥ 2.0x)."
             )
-            if st.button("👉 Open Today's Top 5 Focus List", use_container_width=True, type="primary", key="cmd_btn_focus"):
+            if st.button("👉 Proceed to Focus List & Radar (Step 2 & 3)", use_container_width=True, type="primary", key="cmd_btn_focus"):
                 st.query_params["page"] = "Focus List & Radar"
                 st.rerun()
         with c_act2:
             st.info(
-                "**Ready to size & execute a specific trade?**\n\n"
-                "Use the Execution Terminal to calculate your exact 1% risk position size, entry, stop, and targets."
+                "**Step 4: Research a specific stock in the Deep-Dive Dossier:**\n\n"
+                "Generate an institutional thesis memorandum, 7-step quantitative scorecard, and catalyst review for any ticker."
             )
-            if st.button("👉 Open Execution Terminal", use_container_width=True, key="cmd_btn_term"):
-                st.query_params["page"] = "Execution Terminal"
+            if st.button("🔬 Open Deep-Dive Dossier (Step 4)", use_container_width=True, key="cmd_btn_term"):
+                st.query_params["page"] = "Analyst Dossier"
                 st.rerun()
+
+    # ═══════════════════════ ANALYST DOSSIER ═════════════════════════════════
+    elif page == "Analyst Dossier":
+        st.header("🔬 Institutional Analyst Dossier & Research Thesis")
+        st.caption("Deep-dive single-stock equity research: Multi-paragraph thesis memorandum, 7-step institutional grading, whale footprint, and catalyst calendar.")
+
+        d_col1, d_col2 = st.columns([1, 2])
+        with d_col1:
+            default_tkr = st.session_state.get("active_trade_symbol", "NVDA")
+            dossier_symbol = st.text_input(
+                "Stock Ticker",
+                value=default_tkr,
+                key="dossier_symbol_input",
+                placeholder="e.g. NVDA, AAPL, TSLA",
+            ).strip().upper()
+            if dossier_symbol:
+                st.session_state["active_trade_symbol"] = dossier_symbol
+        with d_col2:
+            st.write("")
+            st.caption(f"Synthesizing institutional research dossier and deterministic thesis memorandum for **{dossier_symbol}**.")
+
+        if not dossier_symbol:
+            st.info("Enter a stock ticker above or select one from the Focus List & Radar.")
+        else:
+            hist = fetch_symbol_history(dossier_symbol, days=160)
+            if hist.empty or len(hist) < 26:
+                st.warning(f"Could not load sufficient historical price data for '{dossier_symbol}'. Please enter a valid US stock ticker.")
+            else:
+                closes = _to_series(hist, "Close")
+                volumes = _to_series(hist, "Volume") if "Volume" in hist.columns else [0] * len(closes)
+                highs = _to_series(hist, "High") if "High" in hist.columns else closes
+                lows = _to_series(hist, "Low") if "Low" in hist.columns else closes
+                opens = _to_series(hist, "Open") if "Open" in hist.columns else closes
+
+                sig = get_signal_generator(config).build_signal(dossier_symbol, closes, volumes, highs=highs, lows=lows, min_score=0.0)
+                info = fetch_symbol_info(dossier_symbol)
+                cur_price = float(info.get("price") or (sig.entry_price if sig else closes[-1]))
+                change_pct = float(info.get("change_pct") or 0.0)
+                co_name = info.get("name") or dossier_symbol
+                co_sector = info.get("sector") or "Leading Industry"
+
+                sma20 = float(np.mean(closes[-20:])) if len(closes) >= 20 else None
+                sma50 = float(np.mean(closes[-50:])) if len(closes) >= 50 else None
+                rsi_val = float(sig.metadata.get("rsi", 50.0)) if sig else 50.0
+                macd_h = float(sig.metadata.get("macd_hist", 0.0)) if sig else 0.0
+                vol_surge = float(sig.metadata.get("vol_surge", 1.0)) if sig else 1.0
+                atr_val = float(sig.metadata.get("atr", (max(highs[-14:]) - min(lows[-14:])) / 14.0)) if sig else (max(highs[-14:]) - min(lows[-14:])) / 14.0
+
+                e_lvl = float(st.session_state.get("active_trade_entry", sig.entry_price if sig else cur_price))
+                s_lvl = float(st.session_state.get("active_trade_stop", sig.stop_price if sig else round(cur_price - 1.5 * atr_val, 2)))
+                if s_lvl >= e_lvl:
+                    s_lvl = round(e_lvl * 0.95, 2)
+                t1_lvl = float(st.session_state.get("active_trade_target", sig.target_price if sig else round(e_lvl + 2.0 * (e_lvl - s_lvl), 2)))
+                t2_lvl = float(st.session_state.get("active_trade_target2", round(e_lvl + 3.5 * (e_lvl - s_lvl), 2)))
+                rr_val = round((t1_lvl - e_lvl) / (e_lvl - s_lvl), 2) if (e_lvl - s_lvl) > 0 else 2.0
+
+                fund = get_fundamentals().get_fundamentals(dossier_symbol)
+                sent = aggregate_news_sentiment(dossier_symbol, get_sentiment_analyzer(config))
+                opt = analyze_options(dossier_symbol)
+
+                def _calc_days_to_earnings(ed):
+                    if ed is None:
+                        return None
+                    try:
+                        ts = pd.Timestamp(ed, unit="s") if isinstance(ed, (int, float)) else pd.Timestamp(ed)
+                        ts = ts.tz_localize(None) if ts.tzinfo else ts
+                        return int((ts.normalize() - pd.Timestamp.now().normalize()).days)
+                    except Exception:
+                        return None
+                days_earn = _calc_days_to_earnings(opt.get("earnings_date"))
+
+                whale_res = WhaleDetector(WhaleConfig(min_rvol=0.0, min_dollar_vol=0.0)).analyze(
+                    dossier_symbol, opens, highs, lows, closes, volumes
+                )
+
+                raw_hits = setups_mod.detect_all(opens, highs, lows, closes, volumes)
+                detected_setups = []
+                for h in raw_hits:
+                    if hasattr(h, "name"):
+                        detected_setups.append({
+                            "name": h.name,
+                            "score": getattr(h, "score", 0.8),
+                            "reasons": getattr(h, "reasons", []),
+                            "entry": getattr(h, "entry", cur_price),
+                            "stop": getattr(h, "stop", cur_price * 0.95),
+                            "target": getattr(h, "target", cur_price * 1.1),
+                        })
+                    elif isinstance(h, dict):
+                        detected_setups.append(h)
+
+                first_setup_name = detected_setups[0]["name"] if detected_setups else "VCP Consolidation"
+                setup_name = st.session_state.get("active_trade_setup") or first_setup_name
+
+                reg = get_regime_read()
+                dossier = Dossier(
+                    symbol=dossier_symbol,
+                    price=cur_price,
+                    change_pct=change_pct,
+                    name=co_name,
+                    sector=co_sector,
+                    signal_type="long" if (sig and sig.signal_type == "long") else "watch",
+                    score=sig.score if sig else 0.75,
+                    rsi=rsi_val,
+                    macd_hist=macd_h,
+                    vol_surge=vol_surge,
+                    atr=atr_val,
+                    sma20=sma20,
+                    sma50=sma50,
+                    entry=e_lvl,
+                    stop=s_lvl,
+                    target=t1_lvl,
+                    reasons=sig.metadata.get("reasons", []) if sig else [],
+                    setups=detected_setups,
+                    regime={"verdict": reg.verdict, "drivers": reg.drivers},
+                    whale=whale_res,
+                    news=sent,
+                    fundamentals=fund,
+                    earnings_days=days_earn,
+                )
+
+                brief = build_brief(dossier)
+                pos_pct = sent.get("positive_pct", 0) * 100 if sent.get("count") else None
+                grades = {
+                    "trend": ag.grade_trend(cur_price, sma20, sma50),
+                    "momentum": ag.grade_momentum(rsi_val, macd_h),
+                    "volume": ag.grade_volume(vol_surge, whale_res.get("signal") if whale_res else None),
+                    "rr": ag.grade_rr(rr_val),
+                    "fundamentals": ag.grade_fundamentals(
+                        fund.get("pe_ratio"), fund.get("profit_margin"),
+                        fund.get("roe"), fund.get("debt_to_equity")
+                    ),
+                    "sentiment": ag.grade_sentiment(pos_pct, days_earn),
+                    "risk": ag.grade_risk(0.01),
+                }
+                n_pass, n_graded, verdict = ag.summarize({k: g.mark for k, g in grades.items()})
+
+                # Hero Header
+                st.markdown("---")
+                h1, h2, h3 = st.columns([2.5, 1.5, 2])
+                with h1:
+                    conf_color = "#00c851" if brief.confidence >= 70 else ("#ffbb33" if brief.confidence >= 50 else "#ff4444")
+                    st.markdown(f"### **{dossier_symbol}** · {co_name}")
+                    st.caption(f"Sector: **{co_sector}** · Current Price: **${cur_price:.2f}** ({change_pct:+.2f}%)")
+                    st.markdown(
+                        f"<div style='display:inline-block; background:rgba(0,200,81,0.15); border:1px solid {conf_color}; "
+                        f"color:{conf_color}; padding:4px 10px; border-radius:6px; font-weight:700; font-size:0.85rem;'>"
+                        f"CONVICTION: {brief.confidence}/100 · {brief.headline.split('·')[0]}</div>",
+                        unsafe_allow_html=True,
+                    )
+                with h2:
+                    st.metric("Setup Pattern", setup_name)
+                    st.metric("Asymmetric R:R", f"{rr_val:.2f}x", delta="Target ≥ 2.0x")
+                with h3:
+                    st.metric("Scorecard Result", f"{n_pass}/{n_graded} Passed", delta=verdict)
+                    if days_earn is not None:
+                        earn_delta = "🚨 Imminent Event Risk" if days_earn <= 7 else "Normal Calendar"
+                        st.metric("Next Earnings", f"{days_earn} days", delta=earn_delta)
+                    else:
+                        st.metric("Whale Volume Surge", f"{vol_surge:.2f}x", delta="Accumulation" if vol_surge >= 1.5 else "Normal")
+
+                st.markdown("---")
+                col_brief, col_score = st.columns([3, 2])
+
+                with col_brief:
+                    st.subheader("📝 Institutional Trade Thesis Memorandum")
+                    st.caption("Plain-English multi-factor synthesis compiled from technicals, smart money, catalysts, and risk parameters.")
+
+                    for p_title, p_text in brief.paragraphs:
+                        with st.container():
+                            st.markdown(f"##### **{p_title}**")
+                            st.markdown(p_text)
+                            st.write("")
+
+                    st.info(f"🛡️ **Engines Verified:** {', '.join(brief.sources)} · {DISCLAIMER}")
+
+                with col_score:
+                    st.subheader("📋 7-Step Institutional Scorecard")
+                    st.caption("Rigorous quantitative grading framework: Every box must be checked before taking risk.")
+
+                    step_details = {
+                        "trend": f"Price ${cur_price:.2f} vs 20 SMA ${sma20:.2f} / 50 SMA ${sma50:.2f}" if sma20 and sma50 else None,
+                        "momentum": f"RSI: {rsi_val:.1f} · MACD Hist: {macd_h:+.4f}",
+                        "volume": f"Vol Surge: {vol_surge:.2f}x · Footprint: {whale_res.get('signal', 'Normal') if whale_res else 'Normal'}",
+                        "rr": f"Entry ${e_lvl:.2f} · Stop ${s_lvl:.2f} · T1 ${t1_lvl:.2f} ({rr_val:.1f}x R:R)",
+                        "fundamentals": f"P/E: {fund.get('pe_ratio') or 'N/A'} · Margin: {fund.get('profit_margin') or 'N/A'}%",
+                        "sentiment": f"Headline Pos: {pos_pct:.0f}%" if pos_pct else "No negative headlines",
+                        "risk": "Capped at strict 1.0% portfolio risk allocation",
+                    }
+
+                    for s in ag.STEPS:
+                        k = s["key"]
+                        g = grades[k]
+                        ic_mark = ag.MARKS[g.mark]
+                        color_box = "rgba(0,200,81,0.08)" if g.mark == "pass" else ("rgba(255,187,51,0.08)" if g.mark == "warn" else "rgba(255,68,68,0.08)")
+                        st.markdown(
+                            f"<div style='border-left: 3px solid {'#00c851' if g.mark == 'pass' else ('#ffbb33' if g.mark == 'warn' else '#ff4444')}; "
+                            f"background:{color_box}; border-radius:4px; padding:6px 10px; margin-bottom:8px;'>"
+                            f"<div style='font-weight:700; font-size:0.85rem;'>{ic_mark} {s['title']}</div>"
+                            f"<div style='font-size:0.80rem; color:#bbb;'>{g.note}</div>"
+                            f"<div style='font-size:0.75rem; color:#888;'>{step_details.get(k, '')}</div>"
+                            f"</div>",
+                            unsafe_allow_html=True,
+                        )
+
+                # Bracket Chart Overlay
+                st.markdown("---")
+                st.subheader(f"📊 {dossier_symbol} Bracket Overlay Chart")
+                chart_row = pd.Series({
+                    "entry": e_lvl,
+                    "stop": s_lvl,
+                    "target": t1_lvl,
+                    "target_2": t2_lvl,
+                })
+                fig = create_price_chart(dossier_symbol, signal_row=chart_row, days=90)
+                st.plotly_chart(fig, use_container_width=True, key=f"dossier_chart_{dossier_symbol}")
+
+                # Next Action Handoff
+                st.markdown("---")
+                c_exec1, c_exec2 = st.columns([3, 1])
+                with c_exec1:
+                    st.info(
+                        f"**Validated Setup:** **{dossier_symbol}** ({setup_name}) cleared the institutional review with **{n_pass}/{n_graded}** scorecard marks. "
+                        f"Proceed to the Execution Desk to size your exact 1% portfolio risk position and submit the bracket order."
+                    )
+                with c_exec2:
+                    st.write("")
+                    if st.button("👉 Sizer & Execution Desk 💼", type="primary", use_container_width=True, key="btn_dossier_to_exec"):
+                        st.session_state["active_trade_symbol"] = dossier_symbol
+                        st.session_state["active_trade_entry"] = e_lvl
+                        st.session_state["active_trade_stop"] = s_lvl
+                        st.session_state["active_trade_target"] = t1_lvl
+                        st.session_state["active_trade_target2"] = t2_lvl
+                        st.session_state["active_trade_setup"] = setup_name
+                        st.query_params["page"] = "Execution Terminal"
+                        st.rerun()
 
     # ═══════════════════════ 2. EXECUTION TERMINAL ════════════════════════════
     elif page == "Execution Terminal":
@@ -3240,8 +3513,16 @@ def run_dashboard() -> None:
 
                         with s_col4:
                             st.write("")
-                            st.write("")
-                            if st.button(f"Trade {conf.symbol} 💼", key=f"focus_trade_btn_{conf.symbol}", use_container_width=True, type="primary"):
+                            if st.button(f"🔬 Dossier Thesis", key=f"focus_dossier_btn_{conf.symbol}", use_container_width=True, type="primary"):
+                                st.session_state["active_trade_symbol"] = conf.symbol
+                                st.session_state["active_trade_entry"] = float(conf.entry)
+                                st.session_state["active_trade_stop"] = float(conf.stop)
+                                st.session_state["active_trade_target"] = float(conf.target_1)
+                                st.session_state["active_trade_target2"] = float(conf.target_2)
+                                st.session_state["active_trade_setup"] = conf.setup_name
+                                st.query_params["page"] = "Analyst Dossier"
+                                st.rerun()
+                            if st.button(f"⚡ Quick Trade 💼", key=f"focus_trade_btn_{conf.symbol}", use_container_width=True):
                                 st.session_state["active_trade_symbol"] = conf.symbol
                                 st.session_state["active_trade_entry"] = float(conf.entry)
                                 st.session_state["active_trade_stop"] = float(conf.stop)

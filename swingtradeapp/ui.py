@@ -28,6 +28,7 @@ NAV_GROUPS: List[Tuple[str, List[Tuple[str, str, str]]]] = [
     ("⚡ Core Workstations", [
         ("Command Center", "speedometer2", "🎯"),
         ("Focus List & Radar", "crosshair", "🚀"),
+        ("Analyst Dossier", "search", "🔬"),
         ("Execution Terminal", "terminal", "💼"),
         ("Performance Journal", "journal-check", "📊"),
     ]),
@@ -360,6 +361,49 @@ def render_header(regime: Any = None) -> None:
         '</div>',
         unsafe_allow_html=True,
     )
+
+
+def render_workflow_stepper(current_page: str, regime_verdict: str = "Trade", top_count: int = 5, active_pos: int = 0) -> None:
+    """Render the institutional 5-stage analyst workflow stepper with live status tags."""
+    core_pages = ["Command Center", "Focus List & Radar", "Analyst Dossier", "Execution Terminal", "Performance Journal"]
+    if current_page not in core_pages:
+        return
+
+    steps = [
+        ("Command Center", "① Macro Tape", f"Tape: {regime_verdict}"),
+        ("Focus List & Radar", "② Trade Radar", f"{top_count} Setups"),
+        ("Analyst Dossier", "③ Analyst Dossier", "Deep-Dive"),
+        ("Execution Terminal", "④ Execution Desk", "1% Risk Sizer"),
+        ("Performance Journal", "⑤ Edge Attribution", f"{active_pos} Open" if active_pos else "Closed Trades"),
+    ]
+
+    st.markdown(
+        "<div style='margin-top: 6px; margin-bottom: 6px; font-size: 0.75rem; text-transform: uppercase; "
+        "letter-spacing: 0.08em; color: #888; font-weight: 700;'>🧭 Institutional Analyst Workflow Pipeline:</div>",
+        unsafe_allow_html=True,
+    )
+    cols = st.columns(len(steps))
+    for idx, (page_name, title, subtitle) in enumerate(steps):
+        is_active = (current_page == page_name)
+        with cols[idx]:
+            bg_color = "rgba(0, 200, 81, 0.15)" if is_active else "rgba(255, 255, 255, 0.03)"
+            border_color = "#00c851" if is_active else "rgba(128, 128, 128, 0.25)"
+            txt_color = "#00c851" if is_active else "inherit"
+            weight = "800" if is_active else "600"
+
+            st.markdown(
+                f"<div style='border: 1px solid {border_color}; border-radius: 6px; padding: 4px 6px; "
+                f"background: {bg_color}; text-align: center; margin-bottom: 2px;'>"
+                f"<div style='font-size: 0.78rem; font-weight: {weight}; color: {txt_color};'>{title}</div>"
+                f"<div style='font-size: 0.68rem; color: #888;'>{subtitle}</div>"
+                f"</div>",
+                unsafe_allow_html=True,
+            )
+            if not is_active:
+                if st.button(f"Step {idx+1}", key=f"flow_step_{idx}_{page_name}", use_container_width=True):
+                    st.query_params["page"] = page_name
+                    st.rerun()
+    st.markdown("<hr style='margin-top: 6px; margin-bottom: 16px; border-color: rgba(128,128,128,0.2);'/>", unsafe_allow_html=True)
 
 
 def _fmt_market_cap(value: Optional[float]) -> str:
