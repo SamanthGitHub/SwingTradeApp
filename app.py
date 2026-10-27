@@ -49,9 +49,21 @@ from swingtradeapp import ui
 from swingtradeapp import youtube as yt
 from swingtradeapp import alpha_engine, alpha_factors, alpha_ml, alpha_validation, datalake
 from swingtradeapp import confluence as cf
+from swingtradeapp.confluence_engine import evaluate_confluence
 from swingtradeapp import clock, errlog, jsonstore, pricestore
 from swingtradeapp.clock import market_phase, now_et
 from swingtradeapp.jsonstore import atomic_write_json, read_json
+from swingtradeapp.journal import (
+    TRADE_JOURNAL_PATH,
+    add_trade,
+    close_trade,
+    compute_setup_attribution,
+    compute_trade_metrics,
+    generate_sample_institutional_trades,
+    load_journal,
+    save_journal,
+    scale_out_trade,
+)
 from swingtradeapp import patterns as patterns_mod, setups as setups_mod, regime as regime_mod
 from swingtradeapp import analysis_guide as ag
 from swingtradeapp import insiders as ins
@@ -962,6 +974,7 @@ def get_primary_sector_rotation() -> List[Dict]:
         "Materials": "XLB",
         "Communication": "XLC",
     }
+    prefetch_histories(list(spdr_etfs.values()), days=45, label="sector ETFs")
     results = []
     for sector, etf in spdr_etfs.items():
         try:
@@ -974,6 +987,31 @@ def get_primary_sector_rotation() -> List[Dict]:
             continue
     results.sort(key=lambda x: x["return_30d"], reverse=True)
     return results
+
+
+def get_symbol_sector_return(symbol: str, sector_rotations: Optional[List[Dict]] = None) -> Optional[float]:
+    """Look up 30-day sector return for a symbol using presets mapping or SPDR ETFs."""
+    from swingtradeapp.tickers import UNIVERSE_PRESETS
+    mapping = {
+        "Technology & Semiconductors": "XLK",
+        "Financials & Payments": "XLF",
+        "Healthcare & Biotech": "XLV",
+        "Energy & Basic Materials": "XLE",
+        "Consumer, Retail & Auto": "XLY",
+        "Industrials & Defense": "XLI",
+    }
+    target_etf = None
+    for group_name, syms in UNIVERSE_PRESETS.items():
+        if syms and symbol in syms and group_name in mapping:
+            target_etf = mapping[group_name]
+            break
+
+    rotations = sector_rotations if sector_rotations is not None else get_primary_sector_rotation()
+    if target_etf and rotations:
+        for r in rotations:
+            if r.get("etf") == target_etf:
+                return r.get("return_30d")
+    return None
 
 
 @st.cache_data(ttl=600, show_spinner=False)
@@ -2335,34 +2373,58 @@ def create_price_chart(symbol: str, signal_row: Optional[pd.Series] = None, days
     if hist.empty:
         return go.Figure()
     closes = _to_series(hist, "Close")
+    opens = _to_series(hist, "Open") if "Open" in hist.columns else closes
+    highs = _to_series(hist, "High") if "High" in hist.columns else closes
+    lows = _to_series(hist, "Low") if "Low" in hist.columns else closes
     dates = hist.index
+
+    # Moving averages
+    ema10 = pd.Series(closes).ewm(span=10, adjust=False).mean()
     sma20 = pd.Series(closes).rolling(20).mean()
     sma50 = pd.Series(closes).rolling(50).mean()
 
     fig = go.Figure()
-    fig.add_trace(go.Scatter(x=dates, y=closes, mode="lines", name="Close",
-                             line=dict(color="#1f77b4", width=2)))
-    fig.add_trace(go.Scatter(x=dates, y=sma20, mode="lines", name="SMA 20",
-                             line=dict(color="orange", width=1, dash="dash")))
-    fig.add_trace(go.Scatter(x=dates, y=sma50, mode="lines", name="SMA 50",
-                             line=dict(color="red", width=1, dash="dash")))
+    fig.add_trace(go.Candlestick(
+        x=dates, open=opens, high=highs, low=lows, close=closes,
+        name="OHLC",
+        increasing_line_color="#00c851", decreasing_line_color="#ff4444",
+        increasing_fillcolor="rgba(0, 200, 81, 0.35)", decreasing_fillcolor="rgba(255, 68, 68, 0.35)",
+    ))
+    fig.add_trace(go.Scatter(x=dates, y=ema10, mode="lines", name="EMA 10 (Runner Trail)",
+                             line=dict(color="#ab47bc", width=1.5, dash="dash")))
+    fig.add_trace(go.Scatter(x=dates, y=sma20, mode="lines", name="SMA 20 (Pullback)",
+                             line=dict(color="#ff9800", width=1.5)))
+    fig.add_trace(go.Scatter(x=dates, y=sma50, mode="lines", name="SMA 50 (Trend Filter)",
+                             line=dict(color="#29b6f6", width=1.5)))
 
     if signal_row is not None:
-        last_date = dates[-1]
-        for level, color, label in [
-            ("entry", "green", "Entry"),
-            ("stop", "red", "Stop"),
-            ("target", "blue", "Target"),
-        ]:
+        bracket_levels = [
+            ("entry", "#00bcd4", "Entry Limit"),
+            ("stop", "#ff4444", "Stop Loss"),
+            ("target", "#00c851", "Target 1 (+2R · 50% exit)"),
+            ("target_1", "#00c851", "Target 1 (+2R · 50% exit)"),
+            ("target_2", "#ffbb33", "Target 2 (+3.5R Runner)"),
+            ("target2", "#ffbb33", "Target 2 (+3.5R Runner)"),
+        ]
+        plotted = set()
+        for level, color, label in bracket_levels:
+            if level in plotted:
+                continue
             val = signal_row.get(level)
-            if val:
-                fig.add_hline(y=val, line_color=color, line_dash="dot",
-                              annotation_text=f"{label} ${val:.2f}", annotation_position="right")
+            if val is not None and not pd.isna(val) and float(val) > 0:
+                plotted.add(level)
+                fig.add_hline(y=float(val), line_color=color, line_dash="dash", line_width=2,
+                              annotation_text=f"{label} ${float(val):.2f}",
+                              annotation_position="right",
+                              annotation_font=dict(color=color, size=11, family="monospace"))
 
     fig.update_layout(
-        title=f"{symbol} — Price & Signals · {_src}",
+        title=f"{symbol} — Price & Execution Brackets · {_src}",
         xaxis_title="Date", yaxis_title="Price ($)",
-        hovermode="x unified", height=450,
+        hovermode="x unified", height=480,
+        xaxis_rangeslider_visible=False,
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+        margin=dict(l=10, r=60, t=50, b=10),
     )
     _source_badge(fig, _src, _note)
     return fig
@@ -2476,48 +2538,10 @@ def create_sector_bar(df: pd.DataFrame) -> go.Figure:
     return fig
 
 
-# ── P&L Tracker helpers ────────────────────────────────────────────────────────
-
-TRADE_JOURNAL_PATH = Path(".data/trade_journal.json")
-
-
-def load_journal() -> List[Dict]:
-    return read_json(TRADE_JOURNAL_PATH, default=[])
-
-
-def save_journal(trades: List[Dict]) -> None:
-    atomic_write_json(TRADE_JOURNAL_PATH, trades)
-
-
-def add_trade(trades: List[Dict], symbol: str, side: str, entry: float,
-              stop: float, target: float, qty: int, score: float) -> None:
-    trades.append({
-        "id": len(trades) + 1,
-        "symbol": symbol,
-        "side": side,
-        "entry_price": entry,
-        "stop_price": stop,
-        "target_price": target,
-        "qty": qty,
-        "score": score,
-        "entry_date": datetime.now().isoformat(),
-        "exit_price": None,
-        "exit_date": None,
-        "status": "open",
-        "pnl": None,
-        "pnl_pct": None,
-    })
-
-
-def close_trade(trades: List[Dict], trade_id: int, exit_price: float) -> None:
-    for t in trades:
-        if t["id"] == trade_id and t["status"] == "open":
-            t["exit_price"] = exit_price
-            t["exit_date"] = datetime.now().isoformat()
-            t["status"] = "closed"
-            t["pnl"] = round((exit_price - t["entry_price"]) * t["qty"], 2)
-            t["pnl_pct"] = round((exit_price - t["entry_price"]) / t["entry_price"] * 100, 2)
-            break
+# ── P&L Tracker & Journal helpers ─────────────────────────────────────────────
+# Core journal functions (load_journal, save_journal, add_trade, scale_out_trade,
+# close_trade, compute_trade_metrics, compute_setup_attribution) are imported
+# directly from swingtradeapp.journal above.
 
 
 # ── Main dashboard ─────────────────────────────────────────────────────────────
@@ -2702,8 +2726,24 @@ def run_dashboard() -> None:
             ).strip().upper()
             st.session_state["active_trade_symbol"] = exec_symbol
         with t_col2:
-            st.write("")
-            st.caption(f"Configuring trade setup and risk parameters for **{exec_symbol}**.")
+            setup_options = [
+                "VCP Consolidation",
+                "Pullback to 20 EMA",
+                "Squeeze Breakout",
+                "Gap & Go Momentum",
+                "Flag Breakout",
+                "Discretionary Swing",
+            ]
+            current_setup = st.session_state.get("active_trade_setup", "VCP Consolidation")
+            if current_setup not in setup_options:
+                setup_options.insert(0, current_setup)
+            chosen_setup = st.selectbox(
+                "Strategy Setup (Attribution Tag)",
+                options=setup_options,
+                index=setup_options.index(current_setup),
+                key="exec_terminal_setup_input",
+            )
+            st.session_state["active_trade_setup"] = chosen_setup
 
         hist = fetch_symbol_history(exec_symbol, days=120)
         if hist.empty or len(hist) < 20:
@@ -2719,12 +2759,18 @@ def run_dashboard() -> None:
             default_stop = float(st.session_state.get("active_trade_stop", round(latest_p - 1.5 * atr_val, 2)))
             if default_stop >= default_entry:
                 default_stop = round(default_entry * 0.95, 2)
-            default_target = float(st.session_state.get("active_trade_target", round(default_entry + 2.5 * (default_entry - default_stop), 2)))
+            default_target = float(st.session_state.get("active_trade_target", round(default_entry + 2.0 * (default_entry - default_stop), 2)))
+            default_target2 = float(st.session_state.get("active_trade_target2", round(default_entry + 3.5 * (default_entry - default_stop), 2)))
 
             chart_col, calc_col = st.columns([3, 2])
             with chart_col:
                 st.subheader(f"📊 {exec_symbol} Bracket Overlay Chart")
-                chart_row = pd.Series({"entry": default_entry, "stop": default_stop, "target": default_target})
+                chart_row = pd.Series({
+                    "entry": default_entry,
+                    "stop": default_stop,
+                    "target": default_target,
+                    "target_2": default_target2,
+                })
                 fig = create_price_chart(exec_symbol, signal_row=chart_row, days=90)
                 st.plotly_chart(fig, use_container_width=True, key=f"exec_chart_{exec_symbol}")
 
@@ -2735,13 +2781,17 @@ def run_dashboard() -> None:
 
                 risk_pct = st.select_slider("Risk per Trade (% of Portfolio)", options=[0.25, 0.50, 0.75, 1.00, 1.50, 2.00], value=1.00, key="exec_risk_pct")
 
-                ec1, ec2, ec3 = st.columns(3)
+                ec1, ec2 = st.columns(2)
                 with ec1:
                     e_price = st.number_input("Entry Price ($)", value=default_entry, step=0.1, key="exec_entry_input")
                 with ec2:
                     s_price = st.number_input("Stop Price ($)", value=default_stop, step=0.1, key="exec_stop_input")
+
+                ec3, ec4 = st.columns(2)
                 with ec3:
-                    t_price = st.number_input("Target Price ($)", value=default_target, step=0.1, key="exec_target_input")
+                    t_price = st.number_input("Target 1 (+2R · 50% exit)", value=default_target, step=0.1, key="exec_target_input")
+                with ec4:
+                    t2_price = st.number_input("Target 2 (+3.5R · Runner)", value=default_target2, step=0.1, key="exec_target2_input")
 
                 dollar_risk = acct_bal * (risk_pct / 100.0)
                 per_share_risk = e_price - s_price
@@ -2750,50 +2800,66 @@ def run_dashboard() -> None:
                     share_qty = max(1, int(dollar_risk / per_share_risk))
                     pos_value = share_qty * e_price
                     alloc_pct = (pos_value / acct_bal) * 100.0
-                    reward = t_price - e_price
-                    rr_ratio = reward / per_share_risk
-                    target1_profit = (t_price - e_price) * share_qty
+                    half_qty = max(1, share_qty // 2)
+                    runner_qty = share_qty - half_qty
+
+                    t1_profit = (t_price - e_price) * half_qty
+                    t2_profit = (t2_price - e_price) * runner_qty
+                    blended_profit = t1_profit + t2_profit
+                    blended_rr = blended_profit / dollar_risk if dollar_risk > 0 else 0.0
 
                     st.markdown("---")
-                    st.markdown("##### 🎯 Calculated Sizing & Expectancy")
+                    st.markdown("##### 🎯 Calculated Sizing & Asymmetric Expectancy")
                     rc1, rc2 = st.columns(2)
                     with rc1:
-                        st.metric("Recommended Shares", f"{share_qty} shares", delta=f"${dollar_risk:.2f} max risk")
+                        st.metric("Total Shares", f"{share_qty} shares", delta=f"${dollar_risk:.2f} max risk ({risk_pct}%)")
                         st.metric("Position Cost", f"${pos_value:,.2f}", delta=f"{alloc_pct:.1f}% portfolio")
                     with rc2:
-                        st.metric("Risk:Reward", f"{rr_ratio:.2f}x", delta=f"+${target1_profit:,.2f} profit")
+                        st.metric("Blended R:R", f"{blended_rr:.2f}x", delta=f"+${blended_profit:,.2f} total profit")
                         st.metric("Stop Distance", f"-${per_share_risk:.2f}", delta=f"-{(per_share_risk/e_price)*100:.1f}%")
 
-                    half_qty = max(1, share_qty // 2)
                     st.info(
                         f"**Staged Trade Execution Plan:**\n\n"
-                        f"1. **Entry**: Buy **{share_qty} shares** at **${e_price:.2f}** with stop-loss at **${s_price:.2f}**. Risk is capped at **${dollar_risk:.2f}**.\n"
-                        f"2. **Scale Out (T1 at ${t_price:.2f})**: Sell **{half_qty} shares** (50%) to lock in **+${(t_price-e_price)*half_qty:,.2f}**. Move stop-loss on remaining **{share_qty-half_qty} shares** to **Breakeven (${e_price:.2f})**.\n"
-                        f"3. **Runner**: Trail the remaining **{share_qty-half_qty} shares** on the 10-period EMA to capture full trend extension."
+                        f"1. **Entry**: Buy **{share_qty} shares** at limit **${e_price:.2f}** with stop-loss at **${s_price:.2f}**. Risk is capped at **${dollar_risk:.2f}** ({risk_pct}%).\n"
+                        f"2. **Scale Out (Target 1 at ${t_price:.2f})**: Sell **{half_qty} shares** (50%) to lock in **+${t1_profit:,.2f}** (+2.0R). Move stop-loss on remaining **{runner_qty} shares** to **Breakeven (${e_price:.2f})**.\n"
+                        f"3. **Runner (Target 2 at ${t2_price:.2f})**: Trail remaining **{runner_qty} shares** on the 10-period EMA toward **${t2_price:.2f}** (+${t2_profit:,.2f})."
                     )
 
                     st.markdown("---")
                     bcol1, bcol2 = st.columns(2)
                     with bcol1:
-                        if st.button("⚡ Send Alpaca Bracket Order", use_container_width=True, type="primary", key="btn_exec_alpaca"):
+                        if st.button("⚡ Execute Bracket Order", use_container_width=True, type="primary", key="btn_exec_alpaca"):
                             bridge = AlpacaExecutionBridge(config)
-                            if bridge.client is None:
-                                st.warning("Alpaca API credentials not configured in `.env`. Running in offline mode.")
+                            setup_name = st.session_state.get("active_trade_setup", "Swing Setup")
+                            order = BracketOrder(
+                                symbol=exec_symbol, qty=share_qty, side="buy",
+                                limit_price=e_price, stop_loss_price=s_price,
+                                take_profit_price=t_price, take_profit_2=t2_price,
+                                setup_name=setup_name,
+                            )
+                            res = bridge.submit_bracket_order(order)
+                            if "error" in res:
+                                st.error(f"Execution Error: {res['error']}")
                             else:
-                                order = BracketOrder(
-                                    symbol=exec_symbol, qty=share_qty, side="buy",
-                                    limit_price=e_price, stop_loss_price=s_price,
-                                    take_profit_price=t_price,
+                                mode_label = res.get("mode", "Alpaca")
+                                ord_id = res.get("id", "N/A")
+                                st.success(f"✅ Bracket Order Accepted [{mode_label}]! Order ID: `{ord_id}` for {share_qty} shares of {exec_symbol}.")
+                                # Auto-record to journal so the trader doesn't have to duplicate
+                                journal = load_journal()
+                                add_trade(
+                                    journal, exec_symbol, "long", e_price, s_price, t_price,
+                                    share_qty, score=0.85, target_2=t2_price, setup_name=setup_name
                                 )
-                                res = bridge.submit_bracket_order(order)
-                                if "error" in res:
-                                    st.error(f"Alpaca error: {res['error']}")
-                                else:
-                                    st.success(f"Bracket order placed for {share_qty} shares of {exec_symbol}!")
+                                save_journal(journal)
+                                st.info("Position automatically logged to Workspace 4: Performance Journal with mark-to-market and trailing stop tracking.")
                     with bcol2:
-                        if st.button("📒 Log to Performance Journal", use_container_width=True, key="btn_exec_journal"):
+                        if st.button("📒 Log Manually to Journal", use_container_width=True, key="btn_exec_journal"):
                             journal = load_journal()
-                            add_trade(journal, exec_symbol, "long", e_price, s_price, t_price, share_qty, score=0.80)
+                            setup_name = st.session_state.get("active_trade_setup", "Swing Setup")
+                            add_trade(
+                                journal, exec_symbol, "long", e_price, s_price, t_price,
+                                share_qty, score=0.80, target_2=t2_price, setup_name=setup_name
+                            )
                             save_journal(journal)
                             st.success(f"Successfully logged {share_qty} shares of {exec_symbol} to Performance Journal!")
                 else:
@@ -2807,96 +2873,275 @@ def run_dashboard() -> None:
         journal = load_journal()
         closed_trades = [t for t in journal if t.get("status") == "closed"]
         open_trades = [t for t in journal if t.get("status") == "open"]
+        metrics = compute_trade_metrics(journal)
 
-        total_pnl = sum(t.get("pnl", 0.0) for t in closed_trades)
-        wins = [t for t in closed_trades if (t.get("pnl") or 0) > 0]
-        losses = [t for t in closed_trades if (t.get("pnl") or 0) <= 0]
-        win_rate = (len(wins) / len(closed_trades) * 100.0) if closed_trades else 0.0
-        gross_profit = sum(t.get("pnl", 0.0) for t in wins)
-        gross_loss = abs(sum(t.get("pnl", 0.0) for t in losses))
-        profit_factor = (gross_profit / gross_loss) if gross_loss > 0 else (gross_profit if gross_profit > 0 else 1.0)
-        avg_win = (gross_profit / len(wins)) if wins else 0.0
-        avg_loss = (gross_loss / len(losses)) if losses else 0.0
-        expectancy = ((win_rate/100.0 * avg_win) - ((1.0 - win_rate/100.0) * avg_loss)) if closed_trades else 0.0
+        if not journal:
+            st.info(
+                "👋 **Welcome to the Institutional Performance Journal!**\n\n"
+                "Track your empirical trading edge, mathematical expectancy ($E$), win rate, and setup attribution.\n\n"
+                "Click the button below to load 8 verified institutional swing trades (VCP, 20 EMA pullbacks, and Squeeze breakouts) to explore the analytics immediately, or log your first position in the Execution Terminal."
+            )
+            c_demo1, c_demo2, _ = st.columns([1.5, 1.5, 3])
+            with c_demo1:
+                if st.button("🧪 Load Sample Verified Trades", type="primary", use_container_width=True, key="btn_load_sample_trades"):
+                    sample_trades = generate_sample_institutional_trades()
+                    save_journal(sample_trades)
+                    st.success("Loaded 8 institutional verified trades! Refreshing dashboard...")
+                    st.rerun()
+            with c_demo2:
+                if st.button("👉 Open Execution Terminal", use_container_width=True, key="btn_go_exec_from_empty_journal"):
+                    st.query_params["page"] = "Execution Terminal"
+                    st.rerun()
 
+        # Top Institutional KPI Strip
         k1, k2, k3, k4, k5 = st.columns(5)
-        k1.metric("Realized P&L", f"${total_pnl:+,.2f}", delta=f"{len(closed_trades)} closed trades")
-        k2.metric("Win Rate", f"{win_rate:.1f}%", delta=f"{len(wins)}W / {len(losses)}L")
-        k3.metric("Profit Factor", f"{profit_factor:.2f}x", delta="Target ≥ 2.0x")
-        k4.metric("Avg Win / Loss", f"${avg_win:.0f} / ${avg_loss:.0f}", delta=f"{avg_win/avg_loss:.1f}x" if avg_loss > 0 else "N/A")
-        k5.metric("Expectancy ($E$)", f"${expectancy:+,.2f}", help="Expected dollar return per trade based on historical edge")
+        pnl_delta = f"{metrics['total_trades']} closed trades"
+        k1.metric("Realized P&L", f"${metrics['total_pnl']:+,.2f}", delta=pnl_delta)
+        k2.metric("Win Rate", f"{metrics['win_rate']:.1f}%", delta=f"{metrics['wins']}W / {metrics['losses']}L")
+        k3.metric("Profit Factor", f"{metrics['profit_factor']:.2f}x", delta="Target ≥ 2.0x")
+        avg_pnl_delta = f"{(metrics['avg_win'] / metrics['avg_loss']):.1f}x payoff" if metrics['avg_loss'] > 0 else "N/A"
+        k4.metric("Avg Win / Loss", f"${metrics['avg_win']:.0f} / ${metrics['avg_loss']:.0f}", delta=avg_pnl_delta)
+        k5.metric(
+            "Expectancy ($E$)",
+            f"${metrics['expectancy']:+,.2f}",
+            delta=f"Avg {metrics['avg_r']:+.2f}R",
+            help="Expected dollar return per trade based on historical edge: E = (P_win * AvgWin) - (P_loss * AvgLoss)",
+        )
 
         st.markdown("---")
 
+        # ── Active Open Positions & Lifecycle Desk ───────────────────────────
+        st.subheader("💼 Active Open Positions & Lifecycle Desk")
+        if not open_trades:
+            st.info("No open positions currently active. Send an order from the Execution Terminal or Focus List to track mark-to-market and 10-EMA trailing exits here.")
+        else:
+            for t in open_trades:
+                sym = t["symbol"]
+                t_id = t["id"]
+                hist = fetch_symbol_history(sym, days=35)
+                if not hist.empty and len(hist) >= 10:
+                    c_ser = _to_series(hist, "Close")
+                    cur_price = float(c_ser[-1])
+                    ema10 = float(pd.Series(c_ser).ewm(span=10, adjust=False).mean().iloc[-1])
+                else:
+                    q = fetch_symbol_info(sym)
+                    cur_price = float(q.get("price") or t["entry_price"])
+                    ema10 = round(cur_price * 0.98, 2)
+
+                entry_p = t["entry_price"]
+                stop_p = t["stop_price"]
+                target_1 = t["target_price"]
+                target_2 = t.get("target_2") or (entry_p + 3.5 * abs(entry_p - stop_p))
+                qty = t["qty"]
+                stage = t.get("stage", "OPEN_FULL")
+                setup_lbl = t.get("setup", "Swing Setup")
+                partial_pnl = t.get("partial_pnl", 0.0) or 0.0
+
+                unrealized_pnl = (cur_price - entry_p) * qty + partial_pnl
+                unrealized_pct = ((cur_price - entry_p) / entry_p) * 100.0
+                init_risk = t.get("initial_dollar_risk") or (abs(entry_p - stop_p) * t.get("initial_qty", qty))
+                current_r = (unrealized_pnl / init_risk) if init_risk > 0 else 0.0
+
+                with st.container():
+                    h_col1, h_col2 = st.columns([3, 1])
+                    with h_col1:
+                        stage_badge = (
+                            "<span style='background:#00c851; color:#000; font-weight:800; padding:2px 8px; border-radius:4px;'>🟢 FULL POSITION (100%)</span>"
+                            if stage == "OPEN_FULL"
+                            else "<span style='background:#ffbb33; color:#000; font-weight:800; padding:2px 8px; border-radius:4px;'>🟡 SCALED 50% (RUNNER ON 10 EMA)</span>"
+                        )
+                        st.markdown(f"#### **#{t_id} {sym}** · `{setup_lbl}` {stage_badge}", unsafe_allow_html=True)
+                        st.caption(f"Entered: `{t.get('entry_date', '')[:10]}` · Current Qty: **{qty} shares** (Initial: {t.get('initial_qty', qty)})")
+                    with h_col2:
+                        st.metric("Unrealized P&L", f"${unrealized_pnl:+,.2f}", delta=f"{current_r:+.2f}R ({unrealized_pct:+.1f}%)")
+
+                    c1, c2, c3, c4 = st.columns(4)
+                    with c1:
+                        st.markdown(f"**Entry Price:** `${entry_p:.2f}`")
+                        be_tag = " *(BREAKEVEN)*" if stage == "SCALED_50_PCT" else ""
+                        st.markdown(f"**Stop-Loss:** `${stop_p:.2f}`{be_tag}")
+                    with c2:
+                        st.markdown(f"**Target 1 (2.0R):** `${target_1:.2f}`")
+                        st.markdown(f"**Target 2 (3.5R):** `${target_2:.2f}`")
+                    with c3:
+                        st.markdown(f"**Current Price:** `${cur_price:.2f}`")
+                        st.markdown(f"**10-day EMA:** `${ema10:.2f}`")
+                    with c4:
+                        dist_t1 = (target_1 - cur_price) / cur_price * 100.0
+                        st.markdown(f"**Distance to T1:** `{dist_t1:+.1f}%`")
+                        dist_ema = (cur_price - ema10) / ema10 * 100.0
+                        st.markdown(f"**Distance to EMA:** `{dist_ema:+.1f}%`")
+
+                    # Automated Lifecycle Trigger Actions
+                    alert_rendered = False
+                    if stage == "OPEN_FULL" and cur_price >= target_1:
+                        alert_rendered = True
+                        st.success(f"🎯 **TARGET 1 HIT (+2.0R)!** Current price (${cur_price:.2f}) reached Target 1 (${target_1:.2f}). Scale out 50% profit and advance stop to Breakeven (${entry_p:.2f}).")
+                        a_col1, a_col2 = st.columns([2, 1])
+                        with a_col1:
+                            if st.button(f"⚡ Scale Out 50% & Move Stop to BE (${entry_p:.2f})", key=f"btn_scale_{t_id}", type="primary", use_container_width=True):
+                                scale_out_trade(journal, t_id, cur_price)
+                                save_journal(journal)
+                                st.success(f"Scaled out 50% of #{t_id} {sym} at ${cur_price:.2f}! Stop moved to Breakeven.")
+                                st.rerun()
+                        with a_col2:
+                            if st.button(f"Close All #{t_id} at Market", key=f"btn_close_all_t1_{t_id}", use_container_width=True):
+                                close_trade(journal, t_id, cur_price, reason="Target 1 Full Exit")
+                                save_journal(journal)
+                                st.rerun()
+
+                    elif stage == "SCALED_50_PCT":
+                        if cur_price < ema10:
+                            alert_rendered = True
+                            st.warning(f"⚠️ **RUNNER EXIT SIGNAL**: Price (${cur_price:.2f}) dropped below the 10-period EMA (${ema10:.2f}). Time to lock in runner profit!")
+                            if st.button(f"🛑 Close Runner on 10 EMA Break (${cur_price:.2f})", key=f"btn_close_runner_ema_{t_id}", type="primary", use_container_width=True):
+                                close_trade(journal, t_id, cur_price, reason="10 EMA Trailing Exit")
+                                save_journal(journal)
+                                st.success(f"Runner closed at ${cur_price:.2f} on 10 EMA trailing signal!")
+                                st.rerun()
+                        elif cur_price >= target_2:
+                            alert_rendered = True
+                            st.success(f"🏆 **TARGET 2 HIT (+3.5R RUNNER)!** Current price reached Target 2 (${target_2:.2f}). Maximum target achieved!")
+                            if st.button(f"💰 Book Final Target 2 Profit (${cur_price:.2f})", key=f"btn_close_t2_{t_id}", type="primary", use_container_width=True):
+                                close_trade(journal, t_id, cur_price, reason="Target 2 Profit Target")
+                                save_journal(journal)
+                                st.rerun()
+
+                    if not alert_rendered:
+                        if cur_price <= stop_p:
+                            st.error(f"🛑 **STOP LOSS HIT**: Price (${cur_price:.2f}) reached or breached stop-loss (${stop_p:.2f}). Cut loss immediately to preserve capital.")
+                            if st.button(f"🛑 Close Position at Stop (${cur_price:.2f})", key=f"btn_stop_{t_id}", type="primary", use_container_width=True):
+                                close_trade(journal, t_id, cur_price, reason="Stop Loss Hit")
+                                save_journal(journal)
+                                st.rerun()
+                        else:
+                            with st.expander(f"Manage #{t_id} {sym} (Manual Exit)"):
+                                m_col1, m_col2, m_col3 = st.columns(3)
+                                with m_col1:
+                                    m_exit_p = st.number_input(f"Exit Price ($)", value=cur_price, step=0.1, key=f"m_exit_price_{t_id}")
+                                with m_col2:
+                                    m_reason = st.selectbox(f"Exit Reason", ["Discretionary Exit", "Target 1 Hit", "10 EMA Trail", "Stop Loss", "Time Stop"], key=f"m_reason_{t_id}")
+                                with m_col3:
+                                    st.write("")
+                                    if st.button("Confirm Exit", key=f"btn_m_confirm_{t_id}", use_container_width=True, type="primary"):
+                                        close_trade(journal, t_id, m_exit_p, reason=m_reason)
+                                        save_journal(journal)
+                                        st.success(f"Trade #{t_id} closed at ${m_exit_p:.2f}!")
+                                        st.rerun()
+                    st.divider()
+
+        # ── Cumulative Equity Curve ───────────────────────────────────────────
         if closed_trades:
-            st.subheader("📈 Cumulative Equity Curve")
+            st.markdown("---")
+            st.subheader("📈 Cumulative Equity Curve (Realized Edge)")
             curve_data = []
             cum = 0.0
             for idx, t in enumerate(closed_trades):
-                cum += t.get("pnl", 0.0)
-                curve_data.append({"Trade": idx + 1, "Cumulative P&L ($)": round(cum, 2), "Symbol": t.get("symbol")})
+                pnl = float(t.get("pnl", 0.0))
+                cum += pnl
+                curve_data.append({
+                    "Trade": idx + 1,
+                    "Cumulative P&L ($)": round(cum, 2),
+                    "Trade P&L ($)": round(pnl, 2),
+                    "Symbol": t.get("symbol"),
+                    "Setup": t.get("setup", "Swing Setup"),
+                    "R": f"{t.get('r_multiple', 0.0):+.2f}R",
+                })
             curve_df = pd.DataFrame(curve_data)
-            fig_curve = px.line(curve_df, x="Trade", y="Cumulative P&L ($)", markers=True, title="Cumulative Realized Edge")
+            fig_curve = px.line(
+                curve_df,
+                x="Trade",
+                y="Cumulative P&L ($)",
+                markers=True,
+                hover_data=["Symbol", "Setup", "Trade P&L ($)", "R"],
+                title="Cumulative Realized Edge ($)",
+            )
             fig_curve.add_hline(y=0, line_dash="dash", line_color="#888888")
-            fig_curve.update_traces(line_color="#00c851" if cum >= 0 else "#ff4444")
+            line_col = "#00c851" if cum >= 0 else "#ff4444"
+            fig_curve.update_traces(line_color=line_col, fill="tozeroy", fillcolor="rgba(0, 200, 81, 0.1)" if cum >= 0 else "rgba(255, 68, 68, 0.1)")
+            fig_curve.update_layout(height=360, margin=dict(l=20, r=20, t=40, b=20))
             st.plotly_chart(fig_curve, use_container_width=True, key="journal_equity_curve")
 
-        st.subheader("💼 Active Open Positions")
-        if not open_trades:
-            st.info("No open positions currently logged. Send an order from the Execution Terminal to track it here.")
-        else:
-            open_rows = []
-            for t in open_trades:
-                sym = t["symbol"]
-                cur_quote = fetch_symbol_info(sym)
-                cur_price = cur_quote.get("price") or t["entry_price"]
-                unrealized = (cur_price - t["entry_price"]) * t["qty"]
-                unrealized_pct = (cur_price - t["entry_price"]) / t["entry_price"] * 100.0
-                open_rows.append({
-                    "ID": t["id"],
-                    "Symbol": sym,
-                    "Entry Date": t.get("entry_date", "")[:10],
-                    "Entry $": f"${t['entry_price']:.2f}",
-                    "Stop $": f"${t['stop_price']:.2f}",
-                    "Target $": f"${t['target_price']:.2f}",
-                    "Qty": t["qty"],
-                    "Current $": f"${cur_price:.2f}",
-                    "Unrealized P&L": f"${unrealized:+,.2f} ({unrealized_pct:+.1f}%)",
-                })
-            st.dataframe(pd.DataFrame(open_rows), use_container_width=True)
-
-            with st.expander("Close an Active Trade"):
-                cl1, cl2, cl3 = st.columns(3)
-                with cl1:
-                    trade_to_close = st.selectbox("Select Trade to Close", [f"#{t['id']} {t['symbol']} (Entry ${t['entry_price']:.2f})" for t in open_trades], key="select_close_trade")
-                    sel_id = int(trade_to_close.split()[0].replace("#", ""))
-                with cl2:
-                    exit_p = st.number_input("Exit Price ($)", min_value=0.01, step=0.1, key="input_exit_price")
-                with cl3:
-                    st.write("")
-                    if st.button("Confirm Exit & Close", use_container_width=True, type="primary", key="btn_confirm_close"):
-                        close_trade(journal, sel_id, exit_p)
-                        save_journal(journal)
-                        st.success(f"Trade #{sel_id} closed at ${exit_p:.2f}!")
-                        st.rerun()
-
+        # ── Institutional Setup Attribution Matrix ───────────────────────────
         if closed_trades:
             st.markdown("---")
-            st.subheader("📜 Closed Trades History")
+            st.subheader("🧠 Institutional Setup Attribution Matrix")
+            st.caption("Empirical performance breakdown by technical setup. Pinpoint which setups produce positive mathematical expectancy.")
+
+            attrib_list = compute_setup_attribution(journal)
+            if attrib_list:
+                att_df = pd.DataFrame(attrib_list)
+                ch_col, tab_col = st.columns([1, 1])
+                with ch_col:
+                    colors = ["#00c851" if p >= 0 else "#ff4444" for p in att_df["total_pnl"]]
+                    fig_bar = go.Figure(data=[
+                        go.Bar(
+                            x=att_df["setup"],
+                            y=att_df["total_pnl"],
+                            marker_color=colors,
+                            text=[f"${p:+,.0f}" for p in att_df["total_pnl"]],
+                            textposition="auto",
+                        )
+                    ])
+                    fig_bar.update_layout(
+                        title="Realized P&L by Setup ($)",
+                        xaxis_title="Strategy Setup",
+                        yaxis_title="Total P&L ($)",
+                        height=320,
+                        margin=dict(l=20, r=20, t=40, b=20),
+                    )
+                    st.plotly_chart(fig_bar, use_container_width=True, key="journal_setup_pnl_chart")
+
+                with tab_col:
+                    display_att = att_df.copy()
+                    display_att.columns = ["Setup", "Trades", "Win Rate (%)", "Profit Factor", "Total P&L ($)", "Expectancy ($)", "Avg R"]
+                    st.dataframe(display_att, use_container_width=True, height=280)
+
+                best_setup = attrib_list[0]
+                worst_setup = attrib_list[-1] if len(attrib_list) > 1 else None
+                if best_setup["total_pnl"] > 0:
+                    insight_txt = (
+                        f"💡 **Institutional Edge Diagnostic**: Strategy **{best_setup['setup']}** generates your highest mathematical edge "
+                        f"with **${best_setup['expectancy']:+,.2f}** expectancy per trade, **{best_setup['win_rate']:.1f}%** win rate, and **{best_setup['profit_factor']:.2f}x** profit factor."
+                    )
+                    if worst_setup and worst_setup["total_pnl"] < 0:
+                        insight_txt += f" Strategy **{worst_setup['setup']}** has negative expectancy (${worst_setup['total_pnl']:+,.2f}) — consider tightening risk or pruning."
+                    st.info(insight_txt)
+
+        # ── Closed Trades Ledger ─────────────────────────────────────────────
+        if closed_trades:
+            st.markdown("---")
+            st.subheader("📜 Closed Trades Ledger")
             log_rows = []
             for t in reversed(closed_trades):
                 log_rows.append({
                     "ID": t["id"],
                     "Symbol": t["symbol"],
-                    "Entry": f"${t['entry_price']:.2f}",
-                    "Exit": f"${t.get('exit_price', 0):.2f}",
-                    "Qty": t["qty"],
+                    "Setup": t.get("setup", "Swing Setup"),
+                    "Entry $": f"${t['entry_price']:.2f}",
+                    "Exit $": f"${t.get('exit_price', 0):.2f}",
+                    "Qty": t.get("initial_qty", t.get("qty")),
                     "P&L ($)": f"${t.get('pnl', 0):+,.2f}",
-                    "P&L (%)": f"{t.get('pnl_pct', 0):+.2f}%",
+                    "Return (%)": f"{t.get('pnl_pct', 0):+.2f}%",
+                    "R-Multiple": f"{t.get('r_multiple', 0):+.2f}R",
+                    "Exit Reason": t.get("exit_reason", "Exit"),
                     "Entry Date": t.get("entry_date", "")[:10],
                     "Exit Date": t.get("exit_date", "")[:10],
                 })
             st.dataframe(pd.DataFrame(log_rows), use_container_width=True)
+
+            with st.expander("🛠️ Journal Data Tools"):
+                u1, u2, _ = st.columns([1.5, 1.5, 3])
+                with u1:
+                    if st.button("🧪 Reload Sample Trades", key="btn_reload_sample"):
+                        save_journal(generate_sample_institutional_trades())
+                        st.success("Reloaded sample verified trades!")
+                        st.rerun()
+                with u2:
+                    if st.button("🗑️ Clear Entire Journal", key="btn_clear_journal"):
+                        save_journal([])
+                        st.warning("Journal cleared!")
+                        st.rerun()
 
     # ═══════════════════════ 4. FOCUS LIST & RADAR / SCREENER ════════════════
     elif page == "Focus List & Radar" or page == "Screener":
@@ -2911,74 +3156,98 @@ def run_dashboard() -> None:
                 st.warning("🟡 **Market Regime: Caution** — Trade at half position size (0.5% risk) and take early profits at Target 1 (+2R).")
 
             # Top 5 Focus List Cards
-            st.subheader("🎯 Today's Top 5 Actionable Setups")
+            st.subheader("🎯 Today's Top 5 Actionable Setups (Quantitative Confluence)")
+            st.caption("Ranked by the 4-pillar institutional engine: Setup Quality (35%), Whale Footprint (25%), Sector Tailwind (20%), and Trend Squeeze (20%).")
+
             with st.spinner("Scanning universe for highest-conviction setups..."):
                 sdf = scan_setups(sample_size=120)
 
+            sec_rotations = get_primary_sector_rotation()
+
             if not sdf.empty and "rr" in sdf.columns:
-                # Quantitative Confluence Scoring (0-100)
-                # Combines technical setup quality, R:R asymmetry bonus, and pattern tag bonuses
-                scored_rows = []
+                confluence_cards = []
                 for _, r in sdf.iterrows():
-                    base_score = float(r.get("score", 50))
-                    rr = float(r.get("rr", 1.0))
-                    tags = str(r.get("tags", ""))
-                    rr_bonus = 15.0 if rr >= 2.5 else (8.0 if rr >= 2.0 else 0.0)
-                    tag_bonus = 5.0 if ("fvg" in tags.lower() or "sweep" in tags.lower()) else 0.0
-                    conviction = min(100.0, max(0.0, base_score + rr_bonus + tag_bonus))
+                    sym = r["symbol"]
+                    hist = fetch_symbol_history(sym, days=120)
+                    if hist.empty or len(hist) < 25:
+                        continue
+                    c = _to_series(hist, "Close")
+                    h = _to_series(hist, "High") if "High" in hist.columns else c
+                    l = _to_series(hist, "Low") if "Low" in hist.columns else c
+                    v = _to_series(hist, "Volume") if "Volume" in hist.columns else [0] * len(c)
+                    sec_ret = get_symbol_sector_return(sym, sec_rotations)
 
-                    entry = float(r["entry"])
-                    stop = float(r["stop"])
-                    risk = abs(entry - stop)
-                    t1 = round(entry + 2.0 * risk if entry >= stop else entry - 2.0 * risk, 2)
-                    t2 = round(entry + 3.5 * risk if entry >= stop else entry - 3.5 * risk, 2)
+                    conf = evaluate_confluence(
+                        symbol=sym,
+                        setup_hit=dict(r),
+                        closes=c,
+                        highs=h,
+                        lows=l,
+                        volumes=v,
+                        sector_ret_30d=sec_ret,
+                        regime_verdict=reg.verdict,
+                    )
+                    confluence_cards.append(conf)
 
-                    row_dict = dict(r)
-                    row_dict["conviction_score"] = conviction
-                    row_dict["target_1"] = t1
-                    row_dict["target_2"] = t2
-                    scored_rows.append(row_dict)
-
-                scored_df = pd.DataFrame(scored_rows)
-                top_setups = (
-                    scored_df[scored_df["rr"] >= 1.8]
-                    .sort_values("conviction_score", ascending=False)
-                    .drop_duplicates(subset=["symbol"])
-                    .head(5)
-                )
+                confluence_cards.sort(key=lambda x: x.conviction_score, reverse=True)
+                seen = set()
+                top_confluence = []
+                for conf in confluence_cards:
+                    if conf.symbol not in seen and conf.rr_target_1 >= 1.8:
+                        seen.add(conf.symbol)
+                        top_confluence.append(conf)
+                    if len(top_confluence) == 5:
+                        break
             else:
-                top_setups = pd.DataFrame()
+                top_confluence = []
 
-            if top_setups.empty:
+            if not top_confluence:
                 st.info("No setups cleared the strict R:R and score filters today. Widen your universe in the screener below or wait for cleaner trend consolidation.")
             else:
-                for idx, r in top_setups.iterrows():
+                for conf in top_confluence:
                     with st.container():
-                        sym = r["symbol"]
-                        s_col1, s_col2, s_col3, s_col4 = st.columns([2, 3, 3, 2])
+                        s_col1, s_col2, s_col3, s_col4 = st.columns([2.5, 3.5, 3.5, 2.5])
                         with s_col1:
-                            st.markdown(f"### **{sym}**")
-                            st.caption(f"Price: **${r['price']:.2f}**")
-                            st.markdown(f"**Setup:** `{r['setup']}`")
+                            grade_badge = (
+                                f"<span style='background:#00c851; color:#000; font-weight:800; padding:2px 8px; border-radius:4px;'>GRADE {conf.grade}</span>"
+                                if conf.grade in ("A+", "A")
+                                else f"<span style='background:#33b5e5; color:#000; font-weight:800; padding:2px 8px; border-radius:4px;'>GRADE {conf.grade}</span>"
+                            )
+                            st.markdown(f"### **{conf.symbol}** {grade_badge}", unsafe_allow_html=True)
+                            st.caption(f"Price: **${conf.price:.2f}** · Setup: `{conf.setup_name}`")
+                            pills_html = (
+                                f"<div style='font-size:0.75rem; margin-top:4px;'>"
+                                f"<span style='background:#222; padding:2px 6px; border-radius:3px; margin-right:4px;'>📐 Tech: {conf.breakdown['technicals']:.0f}</span>"
+                                f"<span style='background:#222; padding:2px 6px; border-radius:3px; margin-right:4px;'>🐋 Whale: {conf.breakdown['whale_volume']:.0f}</span><br/>"
+                                f"<span style='background:#222; padding:2px 6px; border-radius:3px; margin-right:4px;'>🌐 Sector: {conf.breakdown['sector_tailwind']:.0f}</span>"
+                                f"<span style='background:#222; padding:2px 6px; border-radius:3px;'>📈 Trend: {conf.breakdown['trend_structure']:.0f}</span>"
+                                f"</div>"
+                            )
+                            st.markdown(pills_html, unsafe_allow_html=True)
+
                         with s_col2:
-                            st.markdown(f"**Entry Trigger:** `${r['entry']:.2f}`")
-                            st.markdown(f"**Stop-Loss:** `${r['stop']:.2f}` (-{abs(r['stop']-r['entry'])/r['entry']*100:.1f}%)")
-                            st.markdown(f"**Target 1 (2R · Sell 50%):** `${r['target_1']:.2f}` (+{abs(r['target_1']-r['entry'])/r['entry']*100:.1f}%)")
-                            st.markdown(f"**Target 2 (3.5R · Runner):** `${r['target_2']:.2f}` (+{abs(r['target_2']-r['entry'])/r['entry']*100:.1f}%)")
+                            st.markdown(f"**Entry Trigger:** `${conf.entry:.2f}`")
+                            st.markdown(f"**Stop-Loss:** `${conf.stop:.2f}` (-{abs(conf.stop-conf.entry)/conf.entry*100:.1f}%)")
+                            st.markdown(f"**Target 1 (2.0R · 50% exit):** `${conf.target_1:.2f}` (+{abs(conf.target_1-conf.entry)/conf.entry*100:.1f}%)")
+                            st.markdown(f"**Target 2 (3.5R · Runner):** `${conf.target_2:.2f}` (+{abs(conf.target_2-conf.entry)/conf.entry*100:.1f}%)")
+
                         with s_col3:
-                            st.metric("Conviction Score", f"{r['conviction_score']:.0f}/100", delta=f"R:R {r['rr']:.1f}x")
-                            st.caption(f"**Why:** {r.get('why', 'Strong price structure')}")
-                            if r.get('tags'):
-                                st.caption(f"**Tags:** `{r['tags']}`")
+                            st.metric("Conviction Score", f"{conf.conviction_score:.0f}/100", delta=f"R:R {conf.rr_target_1:.1f}x / {conf.rr_target_2:.1f}x")
+                            reasons_txt = " · ".join(conf.reasons[:2]) if conf.reasons else "Clean price consolidation"
+                            st.caption(f"**Key Drivers:** {reasons_txt}")
+                            if conf.tags:
+                                st.caption(f"**Structure Tags:** `{' · '.join(conf.tags)}`")
+
                         with s_col4:
                             st.write("")
                             st.write("")
-                            if st.button(f"Trade {sym} 💼", key=f"focus_trade_btn_{sym}", use_container_width=True, type="primary"):
-                                st.session_state["active_trade_symbol"] = sym
-                                st.session_state["active_trade_entry"] = float(r["entry"])
-                                st.session_state["active_trade_stop"] = float(r["stop"])
-                                st.session_state["active_trade_target"] = float(r["target_1"])
-                                st.session_state["active_trade_target2"] = float(r["target_2"])
+                            if st.button(f"Trade {conf.symbol} 💼", key=f"focus_trade_btn_{conf.symbol}", use_container_width=True, type="primary"):
+                                st.session_state["active_trade_symbol"] = conf.symbol
+                                st.session_state["active_trade_entry"] = float(conf.entry)
+                                st.session_state["active_trade_stop"] = float(conf.stop)
+                                st.session_state["active_trade_target"] = float(conf.target_1)
+                                st.session_state["active_trade_target2"] = float(conf.target_2)
+                                st.session_state["active_trade_setup"] = conf.setup_name
                                 st.query_params["page"] = "Execution Terminal"
                                 st.rerun()
                         st.divider()
