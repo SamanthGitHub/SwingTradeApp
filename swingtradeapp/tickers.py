@@ -264,3 +264,52 @@ def filter_non_penny_stocks(tickers: list, min_price: float = 5.0) -> list:
     # This would be used in conjunction with real price data
     # For now, the MAJOR_US_STOCKS list already excludes penny stocks by definition
     return tickers
+
+
+UNIVERSE_PRESETS = {
+    "Most Active & Liquid": None,
+    "Mega-Cap S&P Leaders": [
+        "AAPL", "MSFT", "NVDA", "AMZN", "GOOGL", "META", "TSLA", "BRK-B", "LLY", "AVGO",
+        "JPM", "WMT", "UNH", "V", "XOM", "MA", "PG", "COST", "JNJ", "HD",
+        "ABBV", "MRK", "CVX", "CRM", "BAC", "KO", "PEP", "NFLX", "AMD", "ORCL",
+    ],
+    "Technology & Semiconductors": [
+        "AAPL", "MSFT", "NVDA", "GOOGL", "AMZN", "META", "AVGO", "TSLA", "AMD", "QCOM",
+        "CRM", "INTC", "MU", "LRCX", "AMAT", "NOW", "PANW", "SNPS", "CDNS", "MRVL",
+        "KLAC", "CRWD", "PLTR", "ANET", "ADBE", "INTU", "ORCL", "IBM", "TXN", "ADI",
+        "SMCI", "ARM", "DELL", "MCHP", "NXPI", "ON", "MPWR", "FTNT", "WDAY", "ROP",
+    ],
+    "Financials & Payments": [
+        "JPM", "BAC", "WFC", "GS", "MS", "BLK", "SCHW", "C", "AXP", "V",
+        "MA", "PYPL", "COF", "PGR", "TRV", "ALL", "CB", "MMC", "AON", "CME",
+        "ICE", "MCO", "SPGI", "AJG", "MET", "PRU", "AFL", "FITB", "MTB", "HBAN",
+    ],
+    "Healthcare & Biotech": [
+        "LLY", "UNH", "JNJ", "ABBV", "MRK", "TMO", "ABT", "DHR", "PFE", "AMGN",
+        "ISRG", "BMY", "GILD", "VRTX", "MDT", "REGN", "SYK", "BSX", "CI", "ELV",
+        "BDX", "ZTS", "EW", "HCA", "MCK", "COR", "A", "IDXX", "IQV", "DXCM",
+    ],
+    "Energy & Basic Materials": [
+        "XOM", "CVX", "COP", "SLB", "EOG", "MPC", "PSX", "VLO", "OXY", "HAL",
+        "WMB", "KMI", "BKR", "FANG", "DVN", "HES", "TRGP", "CTRA", "MRO", "EQT",
+        "LIN", "SHW", "FCX", "APD", "ECL", "NEM", "CTVA", "DOW", "ALB", "MOS",
+    ],
+    "Consumer, Retail & Auto": [
+        "WMT", "COST", "HD", "PG", "KO", "PEP", "MCD", "NKE", "SBUX", "LOW",
+        "TJX", "TGT", "PM", "MO", "CL", "MDLZ", "CMG", "MAR", "BKNG", "F",
+        "GM", "ABNB", "ORLY", "AZO", "ROST", "LULU", "YUM", "KMB", "STZ", "MNST",
+    ],
+    "Industrials & Defense": [
+        "GE", "CAT", "BA", "HON", "UNP", "RTX", "LMT", "DE", "UPS", "FDX",
+        "NOC", "GD", "ETN", "ITW", "EMR", "WM", "CSX", "PCAR", "NSC", "TT",
+        "PH", "CTAS", "CARR", "TDG", "GWW", "JCI", "FAST", "ODFL", "URI", "PWR",
+    ],
+}
+
+
+def get_preset_universe(preset_name: str) -> list:
+    """Return symbol list for a chosen preset category, falling back to screening universe."""
+    symbols = UNIVERSE_PRESETS.get(preset_name)
+    if symbols:
+        return list(symbols)
+    return get_screening_universe()

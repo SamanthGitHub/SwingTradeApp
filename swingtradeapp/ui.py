@@ -12,7 +12,7 @@ app never crashes if the dependency hasn't been installed into the venv yet.
 
 import html
 import urllib.parse
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import streamlit as st
 
@@ -25,41 +25,43 @@ ACCENT_DARK = "#00a843"
 # tuple must stay byte-identical to the `if page == "..."` branches in app.py — it's the routing
 # key. `NAV_ITEMS` (the flat list used by `current_page`/routing) is derived from `NAV_GROUPS`.
 NAV_GROUPS: List[Tuple[str, List[Tuple[str, str, str]]]] = [
-    ("Find ideas", [
-        ("Screener", "graph-up", "📈"),
-        ("Morning Insights", "sun", "☀️"),  # auto-runs (no Scan button) — pre-open briefing
-        ("Rally Radar", "rocket-takeoff", "🚀"),  # early / pre-breakout momentum-ignition setups
-        ("Setup Scanner", "ui-checks-grid", "🧭"),  # named research-backed setups w/ entry/stop/target
-        ("Backtest Lab", "clipboard-data", "🧪"),  # validate any setup on expectancy, not win rate
-        ("Signal Stack", "layers", "🧩"),  # synthesis of the other screens
-        ("Alpha Engine", "cpu", "🧠"),  # cross-sectional factor book + lookahead-free backtest
-        ("ETF Screener", "grid-3x3-gap", "🗂️"),
-        ("Auto Watchlist", "stars", "⭐"),
+    ("⚡ Core Workstations", [
+        ("Command Center", "speedometer2", "🎯"),
+        ("Focus List & Radar", "crosshair", "🚀"),
+        ("Execution Terminal", "terminal", "💼"),
+        ("Performance Journal", "journal-check", "📊"),
     ]),
-    ("What's moving", [
+    ("🔍 Idea Generation", [
+        ("Screener", "graph-up", "📈"),
+        ("Auto Watchlist", "stars", "⭐"),
+        ("Morning Insights", "sun", "☀️"),
+        ("Setup Scanner", "ui-checks-grid", "🧭"),
+        ("Rally Radar", "rocket-takeoff", "⚡"),
+        ("ETF Screener", "grid-3x3-gap", "🗂️"),
+        ("Signal Stack", "layers", "🧩"),
+    ]),
+    ("🔬 Deep Quantitative Lab", [
+        ("Whale Movements", "water", "🐋"),
+        ("Options Flow", "graph-up-arrow", "🎯"),
+        ("Insider Activity", "person-badge", "🕵️"),
+        ("Alpha Engine", "cpu", "🧠"),
+        ("Backtest Lab", "clipboard-data", "🧪"),
+        ("Predictions", "magic", "🔮"),
+    ]),
+    ("📡 Market Tape & Intelligence", [
         ("Pre-Market Movers", "sunrise", "🌅"),
         ("Live Movers", "lightning-charge", "⚡"),
         ("After-Hours & IPOs", "moon-stars", "🌙"),
-        ("Market Regime", "thermometer-half", "🌡️"),  # daily-bias gate + weekday seasonality
+        ("Market Regime", "thermometer-half", "🌡️"),
         ("Heat Map", "fire", "🔥"),
-    ]),
-    ("Deeper signals", [
-        ("Whale Movements", "water", "🐋"),
-        ("Insider Activity", "person-badge", "🕵️"),
-        ("Options Flow", "graph-up-arrow", "🎯"),
-        ("Predictions", "magic", "🔮"),
-    ]),
-    ("Research", [
         ("Market Events", "newspaper", "📰"),
         ("YouTube", "youtube", "📺"),
     ]),
-    ("My positions", [
+    ("⚙️ Account & Portfolio", [
         ("Watchlists", "bookmark-star", "🔖"),
-        ("Compare", "bar-chart-line", "📊"),
+        ("Compare", "bar-chart-line", "⚖️"),
         ("P&L Tracker", "journal-text", "📒"),
         ("Alerts", "bell", "🔔"),
-    ]),
-    ("Help & config", [
         ("How to Analyze", "mortarboard", "🎓"),
         ("Information", "info-circle", "ℹ️"),
         ("Settings", "gear", "⚙️"),
@@ -319,15 +321,42 @@ def inject_theme() -> None:
     st.markdown(_BRAND_CSS, unsafe_allow_html=True)
 
 
-def render_header() -> None:
-    """Branded gradient title block, replacing the plain ``st.title``/markdown."""
+def render_header(regime: Any = None) -> None:
+    """Branded gradient title block with live market regime status pill."""
+    regime_badge = ""
+    if regime is not None:
+        v = getattr(regime, "verdict", "Trade")
+        sc = getattr(regime, "score", 50)
+        if v == "Trade":
+            color = "#00c851"
+            bg = "rgba(0,200,81,0.18)"
+            icon = "🟢"
+            label = f"REGIME: TRADE ({sc}/100)"
+        elif v == "Caution":
+            color = "#ffbb33"
+            bg = "rgba(255,187,51,0.18)"
+            icon = "🟡"
+            label = f"REGIME: CAUTION ({sc}/100)"
+        else:
+            color = "#ff4444"
+            bg = "rgba(255,68,68,0.18)"
+            icon = "🔴"
+            label = "REGIME: STAND ASIDE (CASH)"
+        regime_badge = (
+            f'<div style="background:{bg};border:1px solid {color};color:{color};'
+            f'padding:4px 12px;border-radius:20px;font-size:0.82rem;font-weight:700;'
+            f'letter-spacing:0.5px;display:flex;align-items:center;gap:6px;">'
+            f'<span>{icon}</span>{label}</div>'
+        )
+
     st.markdown(
         '<div class="brand-header">'
         '<div>'
-        '<h1>📈 SwingTrade Pro</h1>'
-        '<p>Multi-factor signals · Backtested edge · Dynamic Kelly sizing · Whale flow</p>'
+        '<h1>🚀 SwingTrade Pro</h1>'
+        '<p>Systematic Edge · Market Regime Gating · 1% Asymmetric Risk · Execution Desk</p>'
         '</div>'
-        '<div class="brand-live"><span class="dot"></span>LIVE</div>'
+        f'<div style="display:flex;align-items:center;gap:12px;">{regime_badge}'
+        '<div class="brand-live"><span class="dot"></span>LIVE</div></div>'
         '</div>',
         unsafe_allow_html=True,
     )

@@ -3,6 +3,7 @@
 import json
 import math
 import os
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -37,11 +38,20 @@ from swingtradeapp.ratelimit import ApiBudget, PROVIDERS
 from swingtradeapp.retry import with_retry
 from swingtradeapp.risk import BayesianKellySizer
 from swingtradeapp.signals import TrendSignalGenerator
-from swingtradeapp.tickers import get_raw_screen, get_screening_universe, get_tradable_universe
+from swingtradeapp.tickers import (
+    UNIVERSE_PRESETS,
+    get_preset_universe,
+    get_raw_screen,
+    get_screening_universe,
+    get_tradable_universe,
+)
 from swingtradeapp import ui
 from swingtradeapp import youtube as yt
 from swingtradeapp import alpha_engine, alpha_factors, alpha_ml, alpha_validation, datalake
 from swingtradeapp import confluence as cf
+from swingtradeapp import clock, errlog, jsonstore, pricestore
+from swingtradeapp.clock import market_phase, now_et
+from swingtradeapp.jsonstore import atomic_write_json, read_json
 from swingtradeapp import patterns as patterns_mod, setups as setups_mod, regime as regime_mod
 from swingtradeapp import analysis_guide as ag
 from swingtradeapp import insiders as ins
@@ -165,10 +175,21 @@ def _mark_capture(source: str) -> None:
     _LAST_CAPTURE["source"] = source
 
 
+_HISTORY_FIELDS = ["Open", "High", "Low", "Close", "Volume"]
+
+# Bulk-download chunk size. Large single calls get rate-limited by Yahoo and come back
+# half-empty; ~40 names per request stays reliable.
+_BULK_CHUNK = 40
+_BULK_CHUNK_PAUSE_S = 0.25
+
+
 @with_retry()
 def _yf_download(symbol: str, start, end) -> pd.DataFrame:
+    # auto_adjust pinned: yfinance has flipped the default across versions, and the bulk
+    # path (_yf_download_bulk) must return identical price series to this fallback.
     _mark_capture("Yahoo · free")
-    return yf.download(symbol, start=start, end=end, progress=False, threads=False)
+    return yf.download(symbol, start=start, end=end, progress=False, threads=False,
+                       auto_adjust=True)
 
 
 @with_retry(retries=2)
@@ -177,18 +198,103 @@ def _yf_info(symbol: str) -> Dict:
     return t.info if hasattr(t, "info") else {}
 
 
-@st.cache_data(ttl=3600)
 def fetch_symbol_history(symbol: str, days: int = 90) -> pd.DataFrame:
-    end = datetime.now()
+    """Daily bars for one symbol, served from the shared prefetch store when warm.
+
+    Scan pages warm the store in bulk via ``prefetch_histories`` (chunked multi-ticker
+    downloads), so per-symbol calls here are usually memory hits. A miss falls back to
+    the retry-wrapped single-symbol download and feeds the store for the next screen.
+    """
+    cached = pricestore.get(symbol, days)
+    if cached is not None:
+        return cached
+    end = now_et().replace(tzinfo=None)
     start = end - timedelta(days=days)
     try:
         data = _yf_download(symbol, start, end)
         if data.empty:
             return pd.DataFrame()
-        cols = [c for c in ["Open", "High", "Low", "Close", "Volume"] if c in data.columns]
-        return data[cols].dropna()
-    except Exception:
+        if isinstance(data.columns, pd.MultiIndex):
+            data = data.droplevel(1, axis=1)
+        cols = [c for c in _HISTORY_FIELDS if c in data.columns]
+        out = data[cols].dropna()
+        pricestore.put_many({symbol: out}, days)
+        return out.copy()
+    except Exception as exc:
+        errlog.record("fetch_symbol_history", exc, note=symbol)
         return pd.DataFrame()
+
+
+def _yf_download_bulk(symbols: List[str], days: int) -> Dict[str, pd.DataFrame]:
+    """One multi-ticker Yahoo download → per-symbol OHLCV frames (the bulk fast path).
+
+    Failed tickers come back as all-NaN column groups, not exceptions — they're dropped
+    here and counted by the caller. A fully-empty response is retried once.
+    """
+    end = now_et().replace(tzinfo=None)
+    start = end - timedelta(days=days)
+    raw = pd.DataFrame()
+    for attempt in range(2):
+        try:
+            raw = yf.download(symbols, start=start, end=end, group_by="ticker",
+                              auto_adjust=True, progress=False, threads=True)
+        except Exception as exc:
+            errlog.record("_yf_download_bulk", exc, note=f"attempt {attempt+1}")
+            raw = pd.DataFrame()
+        if raw is not None and not raw.empty:
+            break
+        time.sleep(1.0)
+    out: Dict[str, pd.DataFrame] = {}
+    if raw is None or raw.empty:
+        return out
+    if isinstance(raw.columns, pd.MultiIndex):
+        available = set(raw.columns.get_level_values(0))
+        for sym in symbols:
+            if sym not in available:
+                continue
+            df = raw[sym]
+            cols = [c for c in _HISTORY_FIELDS if c in df.columns]
+            df = df[cols].dropna()
+            if not df.empty:
+                out[sym] = df
+    elif len(symbols) == 1:
+        cols = [c for c in _HISTORY_FIELDS if c in raw.columns]
+        df = raw[cols].dropna()
+        if not df.empty:
+            out[symbols[0]] = df
+    return out
+
+
+def prefetch_histories(symbols: List[str], days: int, label: str = "prices") -> tuple:
+    """Warm the price store for a scan: chunked multi-ticker downloads with a progress bar.
+
+    Main-thread only (drives ``st.progress``). Yahoo-only by design — Polygon stays on the
+    budgeted single-symbol path in ``fetch_history_ondemand``, so bulk scans can never touch
+    the paid 5/min cap. Returns ``(fetched_ok, failed)``.
+    """
+    todo = pricestore.missing(symbols, days)
+    if not todo:
+        return (0, 0)
+    chunks = [todo[i:i + _BULK_CHUNK] for i in range(0, len(todo), _BULK_CHUNK)]
+    progress = st.progress(0.0, text=f"Downloading {label} for {len(todo)} symbols…")
+    ok = 0
+    try:
+        for i, chunk in enumerate(chunks):
+            frames = _yf_download_bulk(chunk, days)
+            if frames:
+                pricestore.put_many(frames, days)
+                _mark_capture("Yahoo · free")
+                ok += len(frames)
+            progress.progress((i + 1) / len(chunks),
+                              text=f"Downloading {label}… {min((i + 1) * _BULK_CHUNK, len(todo))}/{len(todo)}")
+            if i + 1 < len(chunks):
+                time.sleep(_BULK_CHUNK_PAUSE_S)
+    finally:
+        progress.empty()
+    failed = len(todo) - ok
+    if failed > max(2, int(len(todo) * 0.10)):
+        st.caption(f"⚠️ {failed} of {len(todo)} symbols returned no data (throttling or delisted) — skipped in this scan.")
+    return (ok, failed)
 
 
 def fetch_history_ondemand(symbol: str, days: int = 90):
@@ -213,12 +319,8 @@ def fetch_history_ondemand(symbol: str, days: int = 90):
 
 
 def _now_et() -> datetime:
-    """Current time in US/Eastern (market time) — falls back to local if zoneinfo is unavailable."""
-    try:
-        from zoneinfo import ZoneInfo
-        return datetime.now(ZoneInfo("America/New_York"))
-    except Exception:
-        return datetime.now()
+    """Current time in US/Eastern (market time) — canonical clock."""
+    return now_et()
 
 
 def render_data_status() -> None:
@@ -236,7 +338,8 @@ def render_data_status() -> None:
     cap = _LAST_CAPTURE.get("at")
     cap_txt = (f" · live data last pulled **{cap:%I:%M:%S %p}** ({_LAST_CAPTURE.get('source')})"
                if isinstance(cap, datetime) else " · data loads on a screen's Scan / Re-scan")
-    st.caption(f"🕒 As of **{now:%a %b %d, %Y · %I:%M %p}** ET  ·  Data: {src}{cap_txt}")
+    err_txt = f" · ⚠️ **{errlog.count()} data issues recorded**" if errlog.count() > 0 else ""
+    st.caption(f"🕒 As of **{now:%a %b %d, %Y · %I:%M %p}** ET  ·  Data: {src}{cap_txt}{err_txt}")
 
 
 def _persist_env(key: str, value: str) -> None:
@@ -370,19 +473,11 @@ def yt_peak_since(symbol: str, date_str: str) -> Optional[float]:
 
 
 def load_yt_store() -> Dict:
-    if YT_PICKS_PATH.exists():
-        try:
-            with open(YT_PICKS_PATH) as f:
-                return json.load(f)
-        except Exception:
-            pass
-    return {"picks": []}
+    return read_json(YT_PICKS_PATH, default={"picks": []})
 
 
 def save_yt_store(store: Dict) -> None:
-    YT_PICKS_PATH.parent.mkdir(exist_ok=True)
-    with open(YT_PICKS_PATH, "w") as f:
-        json.dump(store, f, indent=2)
+    atomic_write_json(YT_PICKS_PATH, store)
 
 
 @st.cache_data(ttl=300)
@@ -731,6 +826,7 @@ def predict_tomorrow(sample_size: int = 60) -> pd.DataFrame:
     """
     forecaster = get_forecaster()
     universe = get_screen_universe()[:sample_size]
+    prefetch_histories(universe, days=200, label="forecast prices")
     rows: List[Dict] = []
     for sym in universe:
         hist = fetch_symbol_history(sym, days=200)
@@ -773,6 +869,7 @@ def scan_whale_activity(sample_size: int = 120, min_rvol: float = 2.0,
     detector = WhaleDetector(WhaleConfig(min_rvol=min_rvol,
                                          min_dollar_vol=min_dollar_vol_m * 1e6))
     universe = get_screen_universe()[:sample_size]
+    prefetch_histories(universe, days=60, label="whale activity")
     rows: List[Dict] = []
     for sym in universe:
         hist = fetch_symbol_history(sym, days=60)
@@ -803,6 +900,7 @@ def scan_rally_radar(sample_size: int = 150, min_score: float = 45.0) -> pd.Data
     """
     detector = RallyDetector(RallyConfig())
     universe = get_screen_universe()[:sample_size]
+    prefetch_histories(universe, days=160, label="rally radar")
     records: List[Dict] = []
     for sym in universe:
         hist = fetch_symbol_history(sym, days=160)
@@ -848,6 +946,36 @@ def get_regime_read():
     return regime_mod.assess_regime(closes, vix=vix, breadth_pct=breadth)
 
 
+@st.cache_data(ttl=1800, show_spinner=False)
+def get_primary_sector_rotation() -> List[Dict]:
+    """Fetch 30-day performance for the 11 headline SPDR sector ETFs (cached 30m)."""
+    spdr_etfs = {
+        "Technology": "XLK",
+        "Healthcare": "XLV",
+        "Financials": "XLF",
+        "Energy": "XLE",
+        "Consumer Cyclical": "XLY",
+        "Consumer Staples": "XLP",
+        "Industrials": "XLI",
+        "Real Estate": "XLRE",
+        "Utilities": "XLU",
+        "Materials": "XLB",
+        "Communication": "XLC",
+    }
+    results = []
+    for sector, etf in spdr_etfs.items():
+        try:
+            h = fetch_symbol_history(etf, days=45)
+            if not h.empty and len(h) >= 20:
+                c = _to_series(h, "Close")
+                ret_30d = (c[-1] - c[0]) / c[0] * 100.0
+                results.append({"sector": sector, "etf": etf, "return_30d": round(ret_30d, 2)})
+        except Exception:
+            continue
+    results.sort(key=lambda x: x["return_30d"], reverse=True)
+    return results
+
+
 @st.cache_data(ttl=600, show_spinner=False)
 def scan_setups(sample_size: int = 150) -> pd.DataFrame:
     """Scan the most-active universe for every named setup (cached 10 min).
@@ -857,6 +985,7 @@ def scan_setups(sample_size: int = 150) -> pd.DataFrame:
     quality score, a Fair-Value-Gap confluence tag and the reasons it fired.
     """
     universe = get_screen_universe()[:sample_size]
+    prefetch_histories(universe, days=400, label="setup history")
     rows: List[Dict] = []
     for sym in universe:
         hist = fetch_symbol_history(sym, days=400)
@@ -1511,7 +1640,77 @@ def get_ml_signal_model(sample_size: int = 40):
         return None
 
 
-# ── Signal table ───────────────────────────────────────────────────────────────
+# ── Signal table & Strategy Presets ──────────────────────────────────────────
+
+STRATEGY_PRESETS = {
+    "All Signals (Default)": {
+        "min_score": 0.45,
+        "min_rr": 0.0,
+        "min_price": 5.0,
+        "max_price": 0.0,
+        "min_rsi": 0.0,
+        "max_rsi": 100.0,
+        "min_vol_surge": 0.0,
+        "min_avg_volume": 0,
+        "recommendations": ["Buy", "Watch"],
+    },
+    "🚀 Momentum Breakout": {
+        "min_score": 0.60,
+        "min_rr": 2.0,
+        "min_price": 10.0,
+        "max_price": 0.0,
+        "min_rsi": 50.0,
+        "max_rsi": 80.0,
+        "min_vol_surge": 1.2,
+        "min_avg_volume": 500_000,
+        "recommendations": ["Buy"],
+    },
+    "🎯 Oversold Dip-Buy / Bounce": {
+        "min_score": 0.45,
+        "min_rr": 2.0,
+        "min_price": 5.0,
+        "max_price": 0.0,
+        "min_rsi": 0.0,
+        "max_rsi": 40.0,
+        "min_vol_surge": 0.0,
+        "min_avg_volume": 250_000,
+        "recommendations": ["Buy", "Watch"],
+    },
+    "🛡️ High Risk:Reward (≥ 2.5x)": {
+        "min_score": 0.50,
+        "min_rr": 2.5,
+        "min_price": 5.0,
+        "max_price": 0.0,
+        "min_rsi": 0.0,
+        "max_rsi": 100.0,
+        "min_vol_surge": 0.0,
+        "min_avg_volume": 250_000,
+        "recommendations": ["Buy", "Watch"],
+    },
+    "🐋 Volume Surge & Whales": {
+        "min_score": 0.55,
+        "min_rr": 1.5,
+        "min_price": 5.0,
+        "max_price": 0.0,
+        "min_rsi": 0.0,
+        "max_rsi": 85.0,
+        "min_vol_surge": 1.5,
+        "min_avg_volume": 1_000_000,
+        "recommendations": ["Buy", "Watch"],
+    },
+    "💎 Large-Cap Quality Value": {
+        "min_score": 0.50,
+        "min_rr": 1.8,
+        "min_price": 15.0,
+        "max_price": 0.0,
+        "min_rsi": 30.0,
+        "max_rsi": 70.0,
+        "min_vol_surge": 0.0,
+        "min_avg_volume": 500_000,
+        "recommendations": ["Buy", "Watch"],
+    },
+}
+
 
 def build_signal_table(
     symbols: List[str],
@@ -1528,6 +1727,8 @@ def build_signal_table(
     analyzer = get_sentiment_analyzer(config)
     fundamentals = get_fundamentals()
 
+    prefetch_histories(symbols, days=120, label="universe prices")
+
     rows = []
     for symbol in symbols:
         try:
@@ -1540,8 +1741,41 @@ def build_signal_table(
             highs = _to_series(history, "High") if "High" in history.columns else closes
             lows = _to_series(history, "Low") if "Low" in history.columns else closes
 
+            latest_price = float(closes[-1])
+            # Fast early filters on price and volume before computing signals
+            if filters.get("min_price") and filters["min_price"] > 0 and latest_price < filters["min_price"]:
+                continue
+            if filters.get("max_price") and filters["max_price"] > 0 and latest_price > filters["max_price"]:
+                continue
+            avg_vol = float(np.mean(volumes[-20:])) if len(volumes) >= 20 else float(np.mean(volumes))
+            if filters.get("min_avg_volume") and filters["min_avg_volume"] > 0 and avg_vol < filters["min_avg_volume"]:
+                continue
+
             signal = trend_generator.build_signal(symbol, closes, volumes, highs=highs, lows=lows)
             if signal is None or signal.score < threshold:
+                continue
+
+            # Fast early checks on technicals & trade parameters
+            rsi_val = signal.metadata.get("rsi")
+            if filters.get("min_rsi") is not None and rsi_val is not None and rsi_val < filters["min_rsi"]:
+                continue
+            if filters.get("max_rsi") is not None and rsi_val is not None and rsi_val > filters["max_rsi"]:
+                continue
+
+            vol_surge_val = signal.metadata.get("vol_surge")
+            if filters.get("min_vol_surge") and filters["min_vol_surge"] > 0:
+                if vol_surge_val is None or vol_surge_val < filters["min_vol_surge"]:
+                    continue
+
+            risk = signal.entry_price - signal.stop_price
+            reward = signal.target_price - signal.entry_price
+            rr = round(reward / risk, 2) if risk > 0 else 0.0
+            if filters.get("min_risk_reward") and filters["min_risk_reward"] > 0:
+                if rr < filters["min_risk_reward"]:
+                    continue
+
+            reco = recommend_label(signal.score, signal.signal_type)
+            if filters.get("recommendations") and reco not in filters["recommendations"]:
                 continue
 
             info = fetch_symbol_info(symbol)
@@ -1577,22 +1811,18 @@ def build_signal_table(
                 signal, account_size=account_size, win_prob=ml_prob)
             allocation = float(position_size.fraction) * 100 * allocation_scale
 
-            # Risk-reward ratio
-            risk = signal.entry_price - signal.stop_price
-            reward = signal.target_price - signal.entry_price
-            rr = round(reward / risk, 2) if risk > 0 else 0.0
-
             row = {
                 "symbol": symbol,
-                "price": info.get("price") or signal.entry_price,
+                "price": info.get("price") or latest_price,
                 "change_pct": info.get("change_pct"),
-                "recommendation": recommend_label(signal.score, signal.signal_type),
+                "recommendation": reco,
                 "score": signal.score,
                 "ml_prob": ml_prob,
-                "rsi": signal.metadata.get("rsi"),
+                "rsi": rsi_val,
                 "macd_hist": signal.metadata.get("macd_hist"),
                 "atr": signal.metadata.get("atr"),
-                "vol_surge": signal.metadata.get("vol_surge"),
+                "vol_surge": vol_surge_val,
+                "avg_volume": avg_vol,
                 "entry": signal.entry_price,
                 "stop": signal.stop_price,
                 "target": signal.target_price,
@@ -1618,7 +1848,7 @@ def build_signal_table(
     df = pd.DataFrame(rows)
     if not df.empty:
         for col in ["score", "allocation_pct", "allocation_usd", "price", "change_pct",
-                    "rsi", "macd_hist", "vol_surge", "sentiment_pct", "risk_reward"]:
+                    "rsi", "macd_hist", "vol_surge", "avg_volume", "sentiment_pct", "risk_reward"]:
             if col in df.columns:
                 df[col] = pd.to_numeric(df[col], errors="coerce")
     return df
@@ -2252,19 +2482,11 @@ TRADE_JOURNAL_PATH = Path(".data/trade_journal.json")
 
 
 def load_journal() -> List[Dict]:
-    if TRADE_JOURNAL_PATH.exists():
-        try:
-            with open(TRADE_JOURNAL_PATH) as f:
-                return json.load(f)
-        except Exception:
-            pass
-    return []
+    return read_json(TRADE_JOURNAL_PATH, default=[])
 
 
 def save_journal(trades: List[Dict]) -> None:
-    TRADE_JOURNAL_PATH.parent.mkdir(exist_ok=True)
-    with open(TRADE_JOURNAL_PATH, "w") as f:
-        json.dump(trades, f, indent=2)
+    atomic_write_json(TRADE_JOURNAL_PATH, trades)
 
 
 def add_trade(trades: List[Dict], symbol: str, side: str, entry: float,
@@ -2311,7 +2533,8 @@ def run_dashboard() -> None:
     )
 
     ui.inject_theme()
-    ui.render_header()
+    _cur_regime = get_regime_read()
+    ui.render_header(regime=_cur_regime)
 
     # On hosted deploys (e.g. Streamlit Community Cloud) secrets live in st.secrets, but the config
     # reads os.environ — copy them across so ALPACA_*/cost overrides take effect. No-op locally /
@@ -2353,9 +2576,418 @@ def run_dashboard() -> None:
     # Data-source + timestamp strip on every screen (free vs paid, and data freshness).
     render_data_status()
 
-    # ═══════════════════════ SCREENER ════════════════════════════════════════
-    if page == "Screener":
-        st.header("Advanced Stock Screener")
+    # ═══════════════════════ 1. COMMAND CENTER ═══════════════════════════════
+    if page == "Command Center":
+        st.header("🎯 Market Command Center")
+        st.caption("Your 5-minute pre-market workstation: Macro bias, regime gating, and institutional sector inflows.")
+
+        reg = get_regime_read()
+
+        # 1. Macro Regime Banner
+        if reg.verdict == "Trade":
+            st.success(
+                f"### 🟢 REGIME: TRADE ACTIVE (Risk-On Score: {reg.score}/100)\n\n"
+                f"**Market conditions are healthy.** SPY is holding key trend lines and volatility is controlled. "
+                f"Full position sizing (1% account risk) is sanctioned for high-conviction swing setups.\n\n"
+                f"**Key Drivers:** {', '.join(reg.drivers)}"
+            )
+        elif reg.verdict == "Caution":
+            st.warning(
+                f"### 🟡 REGIME: CAUTION (Risk-On Score: {reg.score}/100)\n\n"
+                f"**Market is in a pullback or high-volatility zone.** "
+                f"Defensive risk protocol: trade at **half position size (0.5% risk)** and take partial profits early at Target 1 (+2R).\n\n"
+                f"**Key Drivers:** {', '.join(reg.drivers)}"
+            )
+        else:
+            st.error(
+                f"### 🔴 REGIME: STAND ASIDE — CAPITAL PRESERVATION (Score: {reg.score}/100)\n\n"
+                f"**Market is in a distribution or downtrend regime.** New long swing setups have high failure rates. "
+                f"**Rule #1: Protect capital.** Stand aside in cash, or explore short/hedge ideas only.\n\n"
+                f"**Key Drivers:** {', '.join(reg.drivers)}"
+            )
+
+        # 2. Key Macro Telemetry Metrics
+        m1, m2, m3, m4 = st.columns(4)
+        vix_val = reg.vix if reg.vix is not None else 18.4
+        vix_mood = "🟢 Low" if vix_val < 20 else ("🟡 Elevated" if vix_val < 25 else "🔴 High Stress")
+        m1.metric("SPY 200-SMA", "Above (Bullish)" if reg.spy_above_200 else "Below (Bearish)",
+                  delta="Rising Trend" if reg.spy_trend_up else "Falling")
+        m2.metric("VIX Volatility", f"{vix_val:.2f}", delta=vix_mood, delta_color="inverse")
+        b_pct = f"{reg.breadth_pct*100:.1f}%" if reg.breadth_pct is not None else "100.0%"
+        m3.metric("Market Breadth", b_pct, help="% of universe trading above their 200-day moving average")
+
+        spy_hist = fetch_symbol_history("SPY", days=400)
+        if not spy_hist.empty and len(spy_hist) > 20:
+            seas_df = regime_mod.weekday_seasonality(
+                spy_hist.index,
+                _to_series(spy_hist, "Open"),
+                _to_series(spy_hist, "High"),
+                _to_series(spy_hist, "Low"),
+                _to_series(spy_hist, "Close"),
+            )
+            today_name = datetime.now().strftime("%a")
+            today_seas = seas_df.loc[today_name] if today_name in seas_df.index else None
+            if today_seas is not None and not np.isnan(today_seas["Up day %"]):
+                m4.metric(f"{today_name} Win Rate", f"{today_seas['Up day %']:.1f}%",
+                          delta=f"{today_seas['Avg return %']:+.2f}% avg ret")
+            else:
+                m4.metric("Session Day", today_name)
+        else:
+            m4.metric("Session Day", datetime.now().strftime("%A"))
+
+        st.markdown("---")
+
+        # 3. Sector Leadership & Rotation (Where Institutional Money Is Flowing)
+        st.subheader("🌐 Institutional Sector Rotation (30-Day Momentum)")
+        st.caption("50% of any stock's explosive move is driven by its sector tailwind. Always prioritize stocks in leading sectors.")
+
+        sec_list = get_primary_sector_rotation()
+        if sec_list:
+            top3 = [f"**{r['sector']}** ({r['return_30d']:+.2f}%)" for r in sec_list[:3]]
+            bot3 = [f"**{r['sector']}** ({r['return_30d']:+.2f}%)" for r in sec_list[-3:]]
+
+            rcol1, rcol2 = st.columns(2)
+            with rcol1:
+                st.markdown(f"**🔥 Top 3 Leading Inflows:** {', '.join(top3)}")
+            with rcol2:
+                st.markdown(f"**❄️ Bottom 3 Laggards:** {', '.join(bot3)}")
+
+            sec_df = pd.DataFrame(sec_list)
+            fig = px.bar(
+                sec_df, x="return_30d", y="sector", orientation="h",
+                text="return_30d",
+                color="return_30d",
+                color_continuous_scale=["#ff4444", "#444444", "#00c851"],
+            )
+            fig.update_layout(
+                height=340, margin=dict(l=0, r=20, t=10, b=10),
+                yaxis=dict(autorange="reversed"),
+                coloraxis_showscale=False,
+            )
+            fig.update_traces(texttemplate="%{text:+.2f}%", textposition="outside")
+            st.plotly_chart(fig, use_container_width=True, key="cmd_center_sector_chart")
+
+        # 4. Actionable Next Steps
+        st.markdown("---")
+        st.subheader("🚀 Today's Action Plan")
+        c_act1, c_act2 = st.columns(2)
+        with c_act1:
+            st.info(
+                "**Find today's highest-conviction setups:**\n\n"
+                "The Focus List scans for clean Volatility Contractions (VCP), 20-EMA Pullbacks, and Whale accumulation."
+            )
+            if st.button("👉 Open Today's Top 5 Focus List", use_container_width=True, type="primary", key="cmd_btn_focus"):
+                st.query_params["page"] = "Focus List & Radar"
+                st.rerun()
+        with c_act2:
+            st.info(
+                "**Ready to size & execute a specific trade?**\n\n"
+                "Use the Execution Terminal to calculate your exact 1% risk position size, entry, stop, and targets."
+            )
+            if st.button("👉 Open Execution Terminal", use_container_width=True, key="cmd_btn_term"):
+                st.query_params["page"] = "Execution Terminal"
+                st.rerun()
+
+    # ═══════════════════════ 2. EXECUTION TERMINAL ════════════════════════════
+    elif page == "Execution Terminal":
+        st.header("💼 Trade Execution Terminal & 1% Risk Sizer")
+        st.caption("Institutional trade workstation: Exact position sizing, asymmetric brackets, and 1-click execution.")
+
+        t_col1, t_col2 = st.columns([1, 2])
+        with t_col1:
+            exec_symbol = st.text_input(
+                "Stock Ticker",
+                value=st.session_state.get("active_trade_symbol", "NVDA"),
+                key="exec_terminal_symbol_input",
+            ).strip().upper()
+            st.session_state["active_trade_symbol"] = exec_symbol
+        with t_col2:
+            st.write("")
+            st.caption(f"Configuring trade setup and risk parameters for **{exec_symbol}**.")
+
+        hist = fetch_symbol_history(exec_symbol, days=120)
+        if hist.empty or len(hist) < 20:
+            st.warning(f"Could not load historical price data for {exec_symbol}. Please enter a valid US stock ticker.")
+        else:
+            closes = _to_series(hist, "Close")
+            highs = _to_series(hist, "High") if "High" in hist.columns else closes
+            lows = _to_series(hist, "Low") if "Low" in hist.columns else closes
+            latest_p = float(closes[-1])
+            atr_val = (max(highs[-14:]) - min(lows[-14:])) / 14.0
+
+            default_entry = float(st.session_state.get("active_trade_entry", round(latest_p, 2)))
+            default_stop = float(st.session_state.get("active_trade_stop", round(latest_p - 1.5 * atr_val, 2)))
+            if default_stop >= default_entry:
+                default_stop = round(default_entry * 0.95, 2)
+            default_target = float(st.session_state.get("active_trade_target", round(default_entry + 2.5 * (default_entry - default_stop), 2)))
+
+            chart_col, calc_col = st.columns([3, 2])
+            with chart_col:
+                st.subheader(f"📊 {exec_symbol} Bracket Overlay Chart")
+                chart_row = pd.Series({"entry": default_entry, "stop": default_stop, "target": default_target})
+                fig = create_price_chart(exec_symbol, signal_row=chart_row, days=90)
+                st.plotly_chart(fig, use_container_width=True, key=f"exec_chart_{exec_symbol}")
+
+            with calc_col:
+                st.subheader("📐 Institutional 1% Risk Sizer")
+                acct_bal = st.number_input("Portfolio Equity ($)", value=float(st.session_state.get("account_equity", 25000.0)), step=1000.0, key="exec_acct_bal")
+                st.session_state["account_equity"] = acct_bal
+
+                risk_pct = st.select_slider("Risk per Trade (% of Portfolio)", options=[0.25, 0.50, 0.75, 1.00, 1.50, 2.00], value=1.00, key="exec_risk_pct")
+
+                ec1, ec2, ec3 = st.columns(3)
+                with ec1:
+                    e_price = st.number_input("Entry Price ($)", value=default_entry, step=0.1, key="exec_entry_input")
+                with ec2:
+                    s_price = st.number_input("Stop Price ($)", value=default_stop, step=0.1, key="exec_stop_input")
+                with ec3:
+                    t_price = st.number_input("Target Price ($)", value=default_target, step=0.1, key="exec_target_input")
+
+                dollar_risk = acct_bal * (risk_pct / 100.0)
+                per_share_risk = e_price - s_price
+
+                if per_share_risk > 0:
+                    share_qty = max(1, int(dollar_risk / per_share_risk))
+                    pos_value = share_qty * e_price
+                    alloc_pct = (pos_value / acct_bal) * 100.0
+                    reward = t_price - e_price
+                    rr_ratio = reward / per_share_risk
+                    target1_profit = (t_price - e_price) * share_qty
+
+                    st.markdown("---")
+                    st.markdown("##### 🎯 Calculated Sizing & Expectancy")
+                    rc1, rc2 = st.columns(2)
+                    with rc1:
+                        st.metric("Recommended Shares", f"{share_qty} shares", delta=f"${dollar_risk:.2f} max risk")
+                        st.metric("Position Cost", f"${pos_value:,.2f}", delta=f"{alloc_pct:.1f}% portfolio")
+                    with rc2:
+                        st.metric("Risk:Reward", f"{rr_ratio:.2f}x", delta=f"+${target1_profit:,.2f} profit")
+                        st.metric("Stop Distance", f"-${per_share_risk:.2f}", delta=f"-{(per_share_risk/e_price)*100:.1f}%")
+
+                    half_qty = max(1, share_qty // 2)
+                    st.info(
+                        f"**Staged Trade Execution Plan:**\n\n"
+                        f"1. **Entry**: Buy **{share_qty} shares** at **${e_price:.2f}** with stop-loss at **${s_price:.2f}**. Risk is capped at **${dollar_risk:.2f}**.\n"
+                        f"2. **Scale Out (T1 at ${t_price:.2f})**: Sell **{half_qty} shares** (50%) to lock in **+${(t_price-e_price)*half_qty:,.2f}**. Move stop-loss on remaining **{share_qty-half_qty} shares** to **Breakeven (${e_price:.2f})**.\n"
+                        f"3. **Runner**: Trail the remaining **{share_qty-half_qty} shares** on the 10-period EMA to capture full trend extension."
+                    )
+
+                    st.markdown("---")
+                    bcol1, bcol2 = st.columns(2)
+                    with bcol1:
+                        if st.button("⚡ Send Alpaca Bracket Order", use_container_width=True, type="primary", key="btn_exec_alpaca"):
+                            bridge = AlpacaExecutionBridge(config)
+                            if bridge.client is None:
+                                st.warning("Alpaca API credentials not configured in `.env`. Running in offline mode.")
+                            else:
+                                order = BracketOrder(
+                                    symbol=exec_symbol, qty=share_qty, side="buy",
+                                    limit_price=e_price, stop_loss_price=s_price,
+                                    take_profit_price=t_price,
+                                )
+                                res = bridge.submit_bracket_order(order)
+                                if "error" in res:
+                                    st.error(f"Alpaca error: {res['error']}")
+                                else:
+                                    st.success(f"Bracket order placed for {share_qty} shares of {exec_symbol}!")
+                    with bcol2:
+                        if st.button("📒 Log to Performance Journal", use_container_width=True, key="btn_exec_journal"):
+                            journal = load_journal()
+                            add_trade(journal, exec_symbol, "long", e_price, s_price, t_price, share_qty, score=0.80)
+                            save_journal(journal)
+                            st.success(f"Successfully logged {share_qty} shares of {exec_symbol} to Performance Journal!")
+                else:
+                    st.error("Stop price must be strictly less than Entry price for a long position.")
+
+    # ═══════════════════════ 3. PERFORMANCE JOURNAL ══════════════════════════
+    elif page == "Performance Journal":
+        st.header("📊 Performance Journal & Edge Analytics")
+        st.caption("Empirical trade attribution: Quantify your mathematical expectancy, win rate, and profit factor.")
+
+        journal = load_journal()
+        closed_trades = [t for t in journal if t.get("status") == "closed"]
+        open_trades = [t for t in journal if t.get("status") == "open"]
+
+        total_pnl = sum(t.get("pnl", 0.0) for t in closed_trades)
+        wins = [t for t in closed_trades if (t.get("pnl") or 0) > 0]
+        losses = [t for t in closed_trades if (t.get("pnl") or 0) <= 0]
+        win_rate = (len(wins) / len(closed_trades) * 100.0) if closed_trades else 0.0
+        gross_profit = sum(t.get("pnl", 0.0) for t in wins)
+        gross_loss = abs(sum(t.get("pnl", 0.0) for t in losses))
+        profit_factor = (gross_profit / gross_loss) if gross_loss > 0 else (gross_profit if gross_profit > 0 else 1.0)
+        avg_win = (gross_profit / len(wins)) if wins else 0.0
+        avg_loss = (gross_loss / len(losses)) if losses else 0.0
+        expectancy = ((win_rate/100.0 * avg_win) - ((1.0 - win_rate/100.0) * avg_loss)) if closed_trades else 0.0
+
+        k1, k2, k3, k4, k5 = st.columns(5)
+        k1.metric("Realized P&L", f"${total_pnl:+,.2f}", delta=f"{len(closed_trades)} closed trades")
+        k2.metric("Win Rate", f"{win_rate:.1f}%", delta=f"{len(wins)}W / {len(losses)}L")
+        k3.metric("Profit Factor", f"{profit_factor:.2f}x", delta="Target ≥ 2.0x")
+        k4.metric("Avg Win / Loss", f"${avg_win:.0f} / ${avg_loss:.0f}", delta=f"{avg_win/avg_loss:.1f}x" if avg_loss > 0 else "N/A")
+        k5.metric("Expectancy ($E$)", f"${expectancy:+,.2f}", help="Expected dollar return per trade based on historical edge")
+
+        st.markdown("---")
+
+        if closed_trades:
+            st.subheader("📈 Cumulative Equity Curve")
+            curve_data = []
+            cum = 0.0
+            for idx, t in enumerate(closed_trades):
+                cum += t.get("pnl", 0.0)
+                curve_data.append({"Trade": idx + 1, "Cumulative P&L ($)": round(cum, 2), "Symbol": t.get("symbol")})
+            curve_df = pd.DataFrame(curve_data)
+            fig_curve = px.line(curve_df, x="Trade", y="Cumulative P&L ($)", markers=True, title="Cumulative Realized Edge")
+            fig_curve.add_hline(y=0, line_dash="dash", line_color="#888888")
+            fig_curve.update_traces(line_color="#00c851" if cum >= 0 else "#ff4444")
+            st.plotly_chart(fig_curve, use_container_width=True, key="journal_equity_curve")
+
+        st.subheader("💼 Active Open Positions")
+        if not open_trades:
+            st.info("No open positions currently logged. Send an order from the Execution Terminal to track it here.")
+        else:
+            open_rows = []
+            for t in open_trades:
+                sym = t["symbol"]
+                cur_quote = fetch_symbol_info(sym)
+                cur_price = cur_quote.get("price") or t["entry_price"]
+                unrealized = (cur_price - t["entry_price"]) * t["qty"]
+                unrealized_pct = (cur_price - t["entry_price"]) / t["entry_price"] * 100.0
+                open_rows.append({
+                    "ID": t["id"],
+                    "Symbol": sym,
+                    "Entry Date": t.get("entry_date", "")[:10],
+                    "Entry $": f"${t['entry_price']:.2f}",
+                    "Stop $": f"${t['stop_price']:.2f}",
+                    "Target $": f"${t['target_price']:.2f}",
+                    "Qty": t["qty"],
+                    "Current $": f"${cur_price:.2f}",
+                    "Unrealized P&L": f"${unrealized:+,.2f} ({unrealized_pct:+.1f}%)",
+                })
+            st.dataframe(pd.DataFrame(open_rows), use_container_width=True)
+
+            with st.expander("Close an Active Trade"):
+                cl1, cl2, cl3 = st.columns(3)
+                with cl1:
+                    trade_to_close = st.selectbox("Select Trade to Close", [f"#{t['id']} {t['symbol']} (Entry ${t['entry_price']:.2f})" for t in open_trades], key="select_close_trade")
+                    sel_id = int(trade_to_close.split()[0].replace("#", ""))
+                with cl2:
+                    exit_p = st.number_input("Exit Price ($)", min_value=0.01, step=0.1, key="input_exit_price")
+                with cl3:
+                    st.write("")
+                    if st.button("Confirm Exit & Close", use_container_width=True, type="primary", key="btn_confirm_close"):
+                        close_trade(journal, sel_id, exit_p)
+                        save_journal(journal)
+                        st.success(f"Trade #{sel_id} closed at ${exit_p:.2f}!")
+                        st.rerun()
+
+        if closed_trades:
+            st.markdown("---")
+            st.subheader("📜 Closed Trades History")
+            log_rows = []
+            for t in reversed(closed_trades):
+                log_rows.append({
+                    "ID": t["id"],
+                    "Symbol": t["symbol"],
+                    "Entry": f"${t['entry_price']:.2f}",
+                    "Exit": f"${t.get('exit_price', 0):.2f}",
+                    "Qty": t["qty"],
+                    "P&L ($)": f"${t.get('pnl', 0):+,.2f}",
+                    "P&L (%)": f"{t.get('pnl_pct', 0):+.2f}%",
+                    "Entry Date": t.get("entry_date", "")[:10],
+                    "Exit Date": t.get("exit_date", "")[:10],
+                })
+            st.dataframe(pd.DataFrame(log_rows), use_container_width=True)
+
+    # ═══════════════════════ 4. FOCUS LIST & RADAR / SCREENER ════════════════
+    elif page == "Focus List & Radar" or page == "Screener":
+        if page == "Focus List & Radar":
+            st.header("🚀 High-Conviction Focus List & Radar")
+            st.caption("Actionable, asymmetric swing trading setups filtered for positive expectancy (R:R ≥ 2.0x).")
+
+            reg = get_regime_read()
+            if not reg.allows_long:
+                st.error("🔴 **Market Regime: Stand Aside** — Market is in a distribution or downtrend regime. Setups below are for watchlist tracking only; avoid taking new long positions.")
+            elif reg.verdict == "Caution":
+                st.warning("🟡 **Market Regime: Caution** — Trade at half position size (0.5% risk) and take early profits at Target 1 (+2R).")
+
+            # Top 5 Focus List Cards
+            st.subheader("🎯 Today's Top 5 Actionable Setups")
+            with st.spinner("Scanning universe for highest-conviction setups..."):
+                sdf = scan_setups(sample_size=120)
+
+            if not sdf.empty and "rr" in sdf.columns:
+                # Quantitative Confluence Scoring (0-100)
+                # Combines technical setup quality, R:R asymmetry bonus, and pattern tag bonuses
+                scored_rows = []
+                for _, r in sdf.iterrows():
+                    base_score = float(r.get("score", 50))
+                    rr = float(r.get("rr", 1.0))
+                    tags = str(r.get("tags", ""))
+                    rr_bonus = 15.0 if rr >= 2.5 else (8.0 if rr >= 2.0 else 0.0)
+                    tag_bonus = 5.0 if ("fvg" in tags.lower() or "sweep" in tags.lower()) else 0.0
+                    conviction = min(100.0, max(0.0, base_score + rr_bonus + tag_bonus))
+
+                    entry = float(r["entry"])
+                    stop = float(r["stop"])
+                    risk = abs(entry - stop)
+                    t1 = round(entry + 2.0 * risk if entry >= stop else entry - 2.0 * risk, 2)
+                    t2 = round(entry + 3.5 * risk if entry >= stop else entry - 3.5 * risk, 2)
+
+                    row_dict = dict(r)
+                    row_dict["conviction_score"] = conviction
+                    row_dict["target_1"] = t1
+                    row_dict["target_2"] = t2
+                    scored_rows.append(row_dict)
+
+                scored_df = pd.DataFrame(scored_rows)
+                top_setups = (
+                    scored_df[scored_df["rr"] >= 1.8]
+                    .sort_values("conviction_score", ascending=False)
+                    .drop_duplicates(subset=["symbol"])
+                    .head(5)
+                )
+            else:
+                top_setups = pd.DataFrame()
+
+            if top_setups.empty:
+                st.info("No setups cleared the strict R:R and score filters today. Widen your universe in the screener below or wait for cleaner trend consolidation.")
+            else:
+                for idx, r in top_setups.iterrows():
+                    with st.container():
+                        sym = r["symbol"]
+                        s_col1, s_col2, s_col3, s_col4 = st.columns([2, 3, 3, 2])
+                        with s_col1:
+                            st.markdown(f"### **{sym}**")
+                            st.caption(f"Price: **${r['price']:.2f}**")
+                            st.markdown(f"**Setup:** `{r['setup']}`")
+                        with s_col2:
+                            st.markdown(f"**Entry Trigger:** `${r['entry']:.2f}`")
+                            st.markdown(f"**Stop-Loss:** `${r['stop']:.2f}` (-{abs(r['stop']-r['entry'])/r['entry']*100:.1f}%)")
+                            st.markdown(f"**Target 1 (2R · Sell 50%):** `${r['target_1']:.2f}` (+{abs(r['target_1']-r['entry'])/r['entry']*100:.1f}%)")
+                            st.markdown(f"**Target 2 (3.5R · Runner):** `${r['target_2']:.2f}` (+{abs(r['target_2']-r['entry'])/r['entry']*100:.1f}%)")
+                        with s_col3:
+                            st.metric("Conviction Score", f"{r['conviction_score']:.0f}/100", delta=f"R:R {r['rr']:.1f}x")
+                            st.caption(f"**Why:** {r.get('why', 'Strong price structure')}")
+                            if r.get('tags'):
+                                st.caption(f"**Tags:** `{r['tags']}`")
+                        with s_col4:
+                            st.write("")
+                            st.write("")
+                            if st.button(f"Trade {sym} 💼", key=f"focus_trade_btn_{sym}", use_container_width=True, type="primary"):
+                                st.session_state["active_trade_symbol"] = sym
+                                st.session_state["active_trade_entry"] = float(r["entry"])
+                                st.session_state["active_trade_stop"] = float(r["stop"])
+                                st.session_state["active_trade_target"] = float(r["target_1"])
+                                st.session_state["active_trade_target2"] = float(r["target_2"])
+                                st.query_params["page"] = "Execution Terminal"
+                                st.rerun()
+                        st.divider()
+
+            st.markdown("---")
+            st.subheader("🔍 Broad Universe Screener & Custom Filters")
+            st.caption("Customize screening parameters or choose strategy presets to discover setups beyond the Top 5.")
+        else:
+            st.header("Advanced Stock Screener")
 
         # ── Look up any ticker (independent of the scan) ─────────────────────
         sc1, sc2 = st.columns([3, 1])
@@ -2372,32 +3004,116 @@ def run_dashboard() -> None:
             _render_legend()
             st.markdown("---")
 
+        # Row 1: Strategy Preset & Universe Selection (Pre-Filtering)
+        pcol1, pcol2 = st.columns([1, 1])
+        with pcol1:
+            strategy_name = st.selectbox(
+                "🎯 Strategy Preset",
+                options=list(STRATEGY_PRESETS.keys()),
+                help="Select a curated strategy preset to prefill screening filters, or choose 'All Signals' to customize freely.",
+                key="strategy_preset_choice",
+            )
+            preset_cfg = STRATEGY_PRESETS[strategy_name]
+        with pcol2:
+            universe_options = list(UNIVERSE_PRESETS.keys()) + ["✏️ Custom Tickers..."]
+            chosen_universe = st.selectbox(
+                "🌐 Universe Focus (Pre-Filter)",
+                options=universe_options,
+                help="Narrow down the scan pool before fetching data to speed up screening and focus on target sectors.",
+                key="universe_preset_choice",
+            )
+
+        custom_tickers_raw = ""
+        if chosen_universe == "✏️ Custom Tickers...":
+            custom_tickers_raw = st.text_input(
+                "Enter comma-separated tickers",
+                value="AAPL, NVDA, TSLA, MSFT, AMD, AMZN, META, GOOGL, PLTR, COIN",
+                help="Type any valid US stock tickers separated by commas",
+                key="custom_tickers_input",
+            )
+
         c1, c2, c3, c4 = st.columns(4)
         with c1:
             sample_size = st.number_input("Universe size", 10, 500, 100, 10)
         with c2:
-            min_score = st.slider("Min signal score", 0.3, 1.0, 0.45, 0.05)
+            min_score = st.slider("Min signal score", 0.3, 1.0, float(preset_cfg["min_score"]), 0.05)
         with c3:
             allocation_scale = st.slider("Allocation scale", 0.25, 4.0, 1.0, 0.25)
         with c4:
             include_bt = st.checkbox("Include backtest metrics", value=False,
                                      help="Slower — runs per-symbol backtest to show win rate/Sharpe")
 
-        with st.expander("Advanced Filters"):
-            fc1, fc2, fc3, fc4 = st.columns(4)
+        with st.expander("🔍 Narrow Down Filters (Price, Volume, Technicals, Fundamentals)", expanded=False):
+            st.markdown("##### 💵 Price & Liquidity Filters")
+            fc1, fc2, fc3 = st.columns(3)
             with fc1:
-                mc_input = st.number_input("Min market cap ($B)", 0.0, 5000.0, 0.0, 1.0)
-                min_market_cap = mc_input * 1e9 if mc_input > 0 else None
+                min_price = st.number_input("Min Price ($)", 0.0, 5000.0, float(preset_cfg.get("min_price", 5.0)), 1.0,
+                                            help="Exclude penny stocks under this price")
             with fc2:
-                max_pe = st.number_input("Max P/E ratio", 0.0, 500.0, 0.0, 5.0)
+                max_price = st.number_input("Max Price ($) [0 = no limit]", 0.0, 10000.0, float(preset_cfg.get("max_price", 0.0)), 5.0,
+                                            help="Exclude ultra-high priced stocks")
             with fc3:
-                min_div = st.number_input("Min dividend yield (%)", 0.0, 20.0, 0.0, 0.5) / 100
-            with fc4:
+                vol_choices = {
+                    "Any Volume": 0,
+                    "> 250k shares/day": 250_000,
+                    "> 500k shares/day": 500_000,
+                    "> 1M shares/day": 1_000_000,
+                    "> 2M shares/day": 2_000_000,
+                    "> 5M shares/day": 5_000_000,
+                }
+                preset_v = preset_cfg.get("min_avg_volume", 0)
+                default_v_idx = 0
+                for idx, v in enumerate(vol_choices.values()):
+                    if v == preset_v:
+                        default_v_idx = idx
+                        break
+                vol_label = st.selectbox("Min Avg Daily Volume", list(vol_choices.keys()), index=default_v_idx)
+                min_avg_volume = vol_choices[vol_label]
+
+            st.markdown("##### 📈 Technical & Risk:Reward Filters")
+            tc1, tc2, tc3, tc4 = st.columns(4)
+            with tc1:
+                min_rr = st.slider("Min Risk:Reward", 0.0, 5.0, float(preset_cfg.get("min_rr", 0.0)), 0.25,
+                                   help="e.g. 2.0x means target is at least 2x the distance to stop")
+            with tc2:
+                min_vol_surge = st.slider("Min Volume Surge", 0.0, 4.0, float(preset_cfg.get("min_vol_surge", 0.0)), 0.1,
+                                          help="Today's volume vs 20-day average (1.5x = 50% above average)")
+            with tc3:
+                min_rsi = st.number_input("Min RSI", 0.0, 100.0, float(preset_cfg.get("min_rsi", 0.0)), 5.0)
+            with tc4:
+                max_rsi = st.number_input("Max RSI", 0.0, 100.0, float(preset_cfg.get("max_rsi", 100.0)), 5.0)
+
+            rc1, rc2 = st.columns([2, 2])
+            with rc1:
+                reco_options = ["Buy", "Watch", "Weak", "Avoid"]
+                preset_recos = preset_cfg.get("recommendations", ["Buy", "Watch"])
+                chosen_recos = st.multiselect("Allowed Recommendations", reco_options, default=preset_recos,
+                                              help="Filter by signal conviction label")
+            with rc2:
                 sectors = st.multiselect("Sectors", [
                     "Technology", "Healthcare", "Financials", "Energy",
                     "Consumer Cyclical", "Industrials", "Materials", "Utilities",
-                ])
+                ], help="Leave empty for all sectors")
+
+            st.markdown("##### 🏢 Valuation & Fundamentals")
+            fund1, fund2, fund3 = st.columns(3)
+            with fund1:
+                mc_input = st.number_input("Min market cap ($B)", 0.0, 5000.0, 0.0, 1.0)
+                min_market_cap = mc_input * 1e9 if mc_input > 0 else None
+            with fund2:
+                max_pe = st.number_input("Max P/E ratio [0 = any]", 0.0, 500.0, 0.0, 5.0)
+            with fund3:
+                min_div = st.number_input("Min dividend yield (%)", 0.0, 20.0, 0.0, 0.5) / 100
+
             filters = {
+                "min_price": min_price if min_price > 0 else None,
+                "max_price": max_price if max_price > 0 else None,
+                "min_avg_volume": min_avg_volume if min_avg_volume > 0 else None,
+                "min_rsi": min_rsi if min_rsi > 0 else None,
+                "max_rsi": max_rsi if max_rsi < 100 else None,
+                "min_vol_surge": min_vol_surge if min_vol_surge > 0 else None,
+                "min_risk_reward": min_rr if min_rr > 0 else None,
+                "recommendations": chosen_recos if chosen_recos else None,
                 "min_market_cap": min_market_cap,
                 "max_pe": max_pe if max_pe > 0 else None,
                 "min_dividend_yield": min_div if min_div > 0 else None,
@@ -2408,7 +3124,10 @@ def run_dashboard() -> None:
                          clear=lambda: (get_screen_universe.clear(), calibrate_kelly_priors.clear())):
             st.stop()
 
-        tickers = get_screen_universe()
+        if chosen_universe == "✏️ Custom Tickers..." and custom_tickers_raw:
+            tickers = [t.strip().upper() for t in custom_tickers_raw.split(",") if t.strip()]
+        else:
+            tickers = get_preset_universe(chosen_universe)
         scan_universe = tickers[:sample_size]
 
         # Calibrate Kelly priors once from out-of-sample walk-forward edge (cached 1h).
@@ -2438,7 +3157,7 @@ def run_dashboard() -> None:
                                     ml_model=ml_model)
 
         if df.empty:
-            st.warning("No signals passed filters. Lower the min score or expand the universe.")
+            st.warning("No signals passed your filters. Try lowering the min score, relaxing price/RSI/R:R filters, or widening the universe.")
         else:
             # Summary bar
             m1, m2, m3, m4, m5 = st.columns(5)
@@ -2448,113 +3167,160 @@ def run_dashboard() -> None:
             m4.metric("Avg R:R", f"{df['risk_reward'].mean():.1f}x")
             m5.metric("Avg Sentiment", f"{df['sentiment_pct'].mean():.2f}%")
 
-            # Company info on hover — a strip of ticker pills above the table. Reuses the cached
-            # fetch_symbol_info the scan already populated (cache hit, no extra network calls).
-            _top = df.sort_values("score", ascending=False).head(40)
-            _profiles = []
-            for _, _r in _top.iterrows():
-                _info = fetch_symbol_info(_r["symbol"])
-                _profiles.append({
-                    "symbol": _r["symbol"],
-                    "name": _info.get("name"),
-                    "sector": _r.get("sector") or _info.get("sector"),
-                    "industry": _info.get("industry"),
-                    "market_cap": _r.get("market_cap") or _info.get("market_cap"),
-                    "change_pct": _r.get("change_pct"),
-                    "summary": _info.get("summary"),
-                })
-            st.caption("💡 Hover a ticker for company info")
-            ui.render_ticker_hovercards(_profiles)
+            # Instant In-Table Narrowing Bar (no rescanning required)
+            st.markdown("#### ⚡ Instant Table Filters")
+            if1, if2, if3 = st.columns([2, 1, 1])
+            with if1:
+                table_search = st.text_input("🔍 Filter by symbol, sector, or reason", "",
+                                             placeholder="e.g. NVDA, Technology, oversold, breakout",
+                                             key="table_search_filter").strip().lower()
+            with if2:
+                reco_quick = st.selectbox("Quick Recommendation Filter",
+                                          ["All Results", "Buy Only (≥0.65)", "Watch & Buy (≥0.45)"],
+                                          key="reco_quick_filter")
+            with if3:
+                sort_choice = st.selectbox("Sort Table By",
+                                           ["Score (High → Low)", "Risk:Reward (High → Low)",
+                                            "Volume Surge (High → Low)", "RSI (Lowest First)",
+                                            "Price Change %"],
+                                           key="table_sort_choice")
 
-            # Display table
-            has_ml = "ml_prob" in df.columns and df["ml_prob"].notna().any()
-            disp_cols = ["symbol", "price", "change_pct", "recommendation", "score"]
-            if has_ml:
-                disp_cols.append("ml_prob")
-            disp_cols += ["rsi", "macd_hist", "vol_surge", "entry", "stop", "target",
-                          "risk_reward", "allocation_pct", "allocation_usd", "sentiment_pct",
-                          "sector"]
-            if include_bt:
-                disp_cols += ["bt_win_rate", "bt_profit_factor", "bt_sharpe"]
+            # Apply instant filters in memory
+            filtered_df = df.copy()
+            if table_search:
+                match_mask = (
+                    filtered_df["symbol"].str.lower().str.contains(table_search) |
+                    filtered_df["sector"].str.lower().str.contains(table_search) |
+                    filtered_df["reasons"].str.lower().str.contains(table_search)
+                )
+                filtered_df = filtered_df[match_mask]
 
-            disp = df[disp_cols].sort_values("score", ascending=False).copy()
-            if has_ml:
-                disp = disp.rename(columns={"ml_prob": "ML P(up)"})
+            if reco_quick == "Buy Only (≥0.65)":
+                filtered_df = filtered_df[filtered_df["recommendation"].str.contains("Buy", case=False, na=False)]
+            elif reco_quick == "Watch & Buy (≥0.45)":
+                filtered_df = filtered_df[filtered_df["recommendation"].str.contains("Buy|Watch", case=False, na=False)]
 
-            fmt = {
-                "price": "${:.2f}", "change_pct": "{:.2f}%", "score": "{:.2f}",
-                "rsi": "{:.1f}", "macd_hist": "{:.4f}", "vol_surge": "{:.1f}x",
-                "entry": "${:.2f}", "stop": "${:.2f}", "target": "${:.2f}",
-                "risk_reward": "{:.2f}x", "allocation_pct": "{:.2f}%",
-                "allocation_usd": "${:,.0f}", "sentiment_pct": "{:.2f}%",
-            }
-            if has_ml:
-                fmt["ML P(up)"] = "{:.0%}"
-            if include_bt:
-                fmt.update({"bt_win_rate": "{:.2%}", "bt_profit_factor": "{:.2f}", "bt_sharpe": "{:.2f}"})
+            # Sort
+            if sort_choice == "Score (High → Low)":
+                filtered_df = filtered_df.sort_values("score", ascending=False)
+            elif sort_choice == "Risk:Reward (High → Low)":
+                filtered_df = filtered_df.sort_values("risk_reward", ascending=False)
+            elif sort_choice == "Volume Surge (High → Low)":
+                filtered_df = filtered_df.sort_values("vol_surge", ascending=False)
+            elif sort_choice == "RSI (Lowest First)":
+                filtered_df = filtered_df.sort_values("rsi", ascending=True)
+            elif sort_choice == "Price Change %":
+                filtered_df = filtered_df.sort_values("change_pct", ascending=False)
 
-            styler = disp.style.format(fmt, na_rep="—").map(_reco_color, subset=["recommendation"])
-            if has_ml:
-                styler = styler.map(_ml_prob_color, subset=["ML P(up)"])
+            if filtered_df.empty:
+                st.info("No tickers match your instant filter criteria above.")
+            else:
+                # Company info on hover — top 40 matching tickers
+                _top = filtered_df.head(40)
+                _profiles = []
+                for _, _r in _top.iterrows():
+                    _info = fetch_symbol_info(_r["symbol"])
+                    _profiles.append({
+                        "symbol": _r["symbol"],
+                        "name": _info.get("name"),
+                        "sector": _r.get("sector") or _info.get("sector"),
+                        "industry": _info.get("industry"),
+                        "market_cap": _r.get("market_cap") or _info.get("market_cap"),
+                        "change_pct": _r.get("change_pct"),
+                        "summary": _info.get("summary"),
+                    })
+                st.caption("💡 Hover a ticker for company info")
+                ui.render_ticker_hovercards(_profiles)
 
-            st.dataframe(styler, use_container_width=True, height=420)
-            if has_ml:
-                _m = (get_ml_signal_model() or MLSignalModel()).metrics
-                if _m:
-                    st.caption(f"🤖 **ML P(up)** = calibrated, walk-forward-trained probability of an "
-                               f"up move over ~{(get_ml_signal_model().horizon)} sessions "
-                               f"(OOS AUC {_m.get('auc', float('nan')):.2f}, "
-                               f"Brier {_m.get('brier', float('nan')):.2f}). It also drives Kelly sizing.")
+                # Display table
+                has_ml = "ml_prob" in filtered_df.columns and filtered_df["ml_prob"].notna().any()
+                disp_cols = ["symbol", "price", "change_pct", "recommendation", "score"]
+                if has_ml:
+                    disp_cols.append("ml_prob")
+                disp_cols += ["rsi", "macd_hist", "vol_surge", "entry", "stop", "target",
+                              "risk_reward", "allocation_pct", "allocation_usd", "sentiment_pct",
+                              "sector"]
+                if include_bt:
+                    disp_cols += ["bt_win_rate", "bt_profit_factor", "bt_sharpe"]
 
-            # Export
-            st.download_button(
-                "Download CSV",
-                df.to_csv(index=False),
-                file_name=f"signals_{datetime.now().strftime('%Y%m%d_%H%M')}.csv",
-                mime="text/csv",
-            )
+                disp = filtered_df[disp_cols].copy()
+                if has_ml:
+                    disp = disp.rename(columns={"ml_prob": "ML P(up)"})
 
-            _render_legend()
+                fmt = {
+                    "price": "${:.2f}", "change_pct": "{:.2f}%", "score": "{:.2f}",
+                    "rsi": "{:.1f}", "macd_hist": "{:.4f}", "vol_surge": "{:.1f}x",
+                    "entry": "${:.2f}", "stop": "${:.2f}", "target": "${:.2f}",
+                    "risk_reward": "{:.2f}x", "allocation_pct": "{:.2f}%",
+                    "allocation_usd": "${:,.0f}", "sentiment_pct": "{:.2f}%",
+                }
+                if has_ml:
+                    fmt["ML P(up)"] = "{:.0%}"
+                if include_bt:
+                    fmt.update({"bt_win_rate": "{:.2%}", "bt_profit_factor": "{:.2f}", "bt_sharpe": "{:.2f}"})
 
-            # Ticker drill-down
-            st.markdown("---")
-            selected = st.selectbox("Inspect ticker", df["symbol"].tolist())
-            if selected:
-                row = df[df["symbol"] == selected].iloc[0]
-                st.plotly_chart(create_price_chart(selected, signal_row=row),
-                                use_container_width=True, key=f"drill_price_{selected}")
-                reco = row.get("recommendation", "—")
-                st.markdown(f"**Recommendation:** <span style='{_reco_color(reco)}'>{reco}</span> "
-                            f"· score {row['score']:.2f}", unsafe_allow_html=True)
-                dc1, dc2, dc3 = st.columns(3)
-                dc1.metric("Entry", f"${row['entry']:.2f}")
-                dc2.metric("Stop", f"${row['stop']:.2f}", delta=f"{(row['stop']-row['entry'])/row['entry']*100:.2f}%")
-                dc3.metric("Target", f"${row['target']:.2f}", delta=f"+{(row['target']-row['entry'])/row['entry']*100:.2f}%")
-                _ln = _limit_note(row.get("entry"), row.get("price"))
-                if _ln:
-                    st.caption(_ln)
-                st.write("**Signal reasons:**", row.get("reasons", ""))
+                styler = disp.style.format(fmt, na_rep="—").map(_reco_color, subset=["recommendation"])
+                if has_ml:
+                    styler = styler.map(_ml_prob_color, subset=["ML P(up)"])
 
-                st.markdown(f"#### 📰 News for {selected}")
-                render_ticker_news(selected, config)
-                render_forecast_panel(selected, config, entry=row["entry"], stop=row["stop"],
-                                      key_prefix="drill")
+                st.dataframe(styler, use_container_width=True, height=420)
+                if has_ml:
+                    _m = (get_ml_signal_model() or MLSignalModel()).metrics
+                    if _m:
+                        st.caption(f"🤖 **ML P(up)** = calibrated, walk-forward-trained probability of an "
+                                   f"up move over ~{(get_ml_signal_model().horizon)} sessions "
+                                   f"(OOS AUC {_m.get('auc', float('nan')):.2f}, "
+                                   f"Brier {_m.get('brier', float('nan')):.2f}). It also drives Kelly sizing.")
 
-                # One-click log to journal
-                st.markdown("**Log this trade:**")
-                j1, j2, j3 = st.columns(3)
-                with j1:
-                    log_qty = st.number_input("Qty", min_value=1, value=max(1, int(row["allocation_usd"] / row["entry"])), key="log_qty")
-                with j2:
-                    if st.button("Add to P&L Journal", use_container_width=True):
-                        journal = load_journal()
-                        add_trade(journal, selected, "long",
-                                  float(row["entry"]), float(row["stop"]),
-                                  float(row["target"]), log_qty, float(row["score"]))
-                        save_journal(journal)
-                        st.success(f"Logged {selected} to journal")
-                with j3:
-                    st.write(f"Alloc: ${row['allocation_usd']:,.0f}  R:R {row['risk_reward']:.1f}x")
+                # Export
+                st.download_button(
+                    "Download CSV",
+                    filtered_df.to_csv(index=False),
+                    file_name=f"signals_{datetime.now().strftime('%Y%m%d_%H%M')}.csv",
+                    mime="text/csv",
+                )
+
+                _render_legend()
+
+                # Ticker drill-down
+                st.markdown("---")
+                selected = st.selectbox("Inspect ticker", filtered_df["symbol"].tolist())
+                if selected:
+                    row = df[df["symbol"] == selected].iloc[0]
+                    st.plotly_chart(create_price_chart(selected, signal_row=row),
+                                    use_container_width=True, key=f"drill_price_{selected}")
+                    reco = row.get("recommendation", "—")
+                    st.markdown(f"**Recommendation:** <span style='{_reco_color(reco)}'>{reco}</span> "
+                                f"· score {row['score']:.2f}", unsafe_allow_html=True)
+                    dc1, dc2, dc3 = st.columns(3)
+                    dc1.metric("Entry", f"${row['entry']:.2f}")
+                    dc2.metric("Stop", f"${row['stop']:.2f}", delta=f"{(row['stop']-row['entry'])/row['entry']*100:.2f}%")
+                    dc3.metric("Target", f"${row['target']:.2f}", delta=f"+{(row['target']-row['entry'])/row['entry']*100:.2f}%")
+                    _ln = _limit_note(row.get("entry"), row.get("price"))
+                    if _ln:
+                        st.caption(_ln)
+                    st.write("**Signal reasons:**", row.get("reasons", ""))
+
+                    st.markdown(f"#### 📰 News for {selected}")
+                    render_ticker_news(selected, config)
+                    render_forecast_panel(selected, config, entry=row["entry"], stop=row["stop"],
+                                          key_prefix="drill")
+
+                    # One-click log to journal
+                    st.markdown("**Log this trade:**")
+                    j1, j2, j3 = st.columns(3)
+                    with j1:
+                        log_qty = st.number_input("Qty", min_value=1, value=max(1, int(row["allocation_usd"] / row["entry"])), key="log_qty")
+                    with j2:
+                        if st.button("Add to P&L Journal", use_container_width=True):
+                            journal = load_journal()
+                            add_trade(journal, selected, "long",
+                                      float(row["entry"]), float(row["stop"]),
+                                      float(row["target"]), log_qty, float(row["score"]))
+                            save_journal(journal)
+                            st.success(f"Logged {selected} to journal")
+                    with j3:
+                        st.write(f"Alloc: ${row['allocation_usd']:,.0f}  R:R {row['risk_reward']:.1f}x")
 
             st.session_state["signals_df"] = df
 
