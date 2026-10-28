@@ -122,3 +122,4 @@ def evaluate_market_regime() -> RegimeVerdict:
             headline="🟢 REGIME GREEN: TRADE ACTIVE (Full 1.0% Asymmetric Risk Authorized)",
             reasons=reasons,
         )
+

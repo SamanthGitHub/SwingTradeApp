@@ -88,3 +88,4 @@ class SwingEngine:
             "new_orders": new_orders,
             "report_text": report_text,
         }
+

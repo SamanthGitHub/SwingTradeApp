@@ -206,3 +206,4 @@ def scan_for_setups(universe_data: Dict[str, pd.DataFrame]) -> List[SetupSignal]
     # Sort by quality score descending
     signals.sort(key=lambda s: s.score, reverse=True)
     return signals
+

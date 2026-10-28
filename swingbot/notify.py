@@ -95,3 +95,4 @@ def send_discord_alert(webhook_url: str, message: str) -> bool:
             return True
     except Exception:
         return False
+

@@ -183,3 +183,4 @@ def update_trade_close(
             ))
     finally:
         conn.close()
+

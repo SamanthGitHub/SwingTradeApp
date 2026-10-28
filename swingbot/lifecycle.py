@@ -117,3 +117,4 @@ def process_active_portfolio() -> List[LifecycleEvent]:
         ))
 
     return events
+

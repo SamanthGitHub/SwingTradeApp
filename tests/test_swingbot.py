@@ -144,3 +144,4 @@ def test_sqlite_trade_lifecycle_desk():
         # R-multiple = $750 / $300 initial risk = +2.5R
         assert closed_t["r_multiple"] == 2.5
         assert "10 EMA" in closed_t["exit_reason"]
+
