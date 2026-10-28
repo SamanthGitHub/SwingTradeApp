@@ -25,46 +25,15 @@ ACCENT_DARK = "#00a843"
 # tuple must stay byte-identical to the `if page == "..."` branches in app.py — it's the routing
 # key. `NAV_ITEMS` (the flat list used by `current_page`/routing) is derived from `NAV_GROUPS`.
 NAV_GROUPS: List[Tuple[str, List[Tuple[str, str, str]]]] = [
-    ("⚡ Core Workstations", [
+    ("⚡ Institutional Workstations", [
         ("Command Center", "speedometer2", "🎯"),
         ("Focus List & Radar", "crosshair", "🚀"),
         ("Analyst Dossier", "search", "🔬"),
+        ("Backtest Lab", "clipboard-data", "🧪"),
         ("Execution Terminal", "terminal", "💼"),
         ("Performance Journal", "journal-check", "📊"),
     ]),
-    ("🔍 Idea Generation", [
-        ("Screener", "graph-up", "📈"),
-        ("Auto Watchlist", "stars", "⭐"),
-        ("Morning Insights", "sun", "☀️"),
-        ("Setup Scanner", "ui-checks-grid", "🧭"),
-        ("Rally Radar", "rocket-takeoff", "⚡"),
-        ("ETF Screener", "grid-3x3-gap", "🗂️"),
-        ("Signal Stack", "layers", "🧩"),
-    ]),
-    ("🔬 Deep Quantitative Lab", [
-        ("Whale Movements", "water", "🐋"),
-        ("Options Flow", "graph-up-arrow", "🎯"),
-        ("Insider Activity", "person-badge", "🕵️"),
-        ("Alpha Engine", "cpu", "🧠"),
-        ("Backtest Lab", "clipboard-data", "🧪"),
-        ("Predictions", "magic", "🔮"),
-    ]),
-    ("📡 Market Tape & Intelligence", [
-        ("Pre-Market Movers", "sunrise", "🌅"),
-        ("Live Movers", "lightning-charge", "⚡"),
-        ("After-Hours & IPOs", "moon-stars", "🌙"),
-        ("Market Regime", "thermometer-half", "🌡️"),
-        ("Heat Map", "fire", "🔥"),
-        ("Market Events", "newspaper", "📰"),
-        ("YouTube", "youtube", "📺"),
-    ]),
-    ("⚙️ Account & Portfolio", [
-        ("Watchlists", "bookmark-star", "🔖"),
-        ("Compare", "bar-chart-line", "⚖️"),
-        ("P&L Tracker", "journal-text", "📒"),
-        ("Alerts", "bell", "🔔"),
-        ("How to Analyze", "mortarboard", "🎓"),
-        ("Information", "info-circle", "ℹ️"),
+    ("⚙️ System", [
         ("Settings", "gear", "⚙️"),
     ]),
 ]
@@ -364,8 +333,8 @@ def render_header(regime: Any = None) -> None:
 
 
 def render_workflow_stepper(current_page: str, regime_verdict: str = "Trade", top_count: int = 5, active_pos: int = 0) -> None:
-    """Render the institutional 5-stage analyst workflow stepper with live status tags."""
-    core_pages = ["Command Center", "Focus List & Radar", "Analyst Dossier", "Execution Terminal", "Performance Journal"]
+    """Render the institutional 6-stage analyst workflow stepper with live status tags."""
+    core_pages = ["Command Center", "Focus List & Radar", "Analyst Dossier", "Backtest Lab", "Execution Terminal", "Performance Journal"]
     if current_page not in core_pages:
         return
 
@@ -373,8 +342,9 @@ def render_workflow_stepper(current_page: str, regime_verdict: str = "Trade", to
         ("Command Center", "① Macro Tape", f"Tape: {regime_verdict}"),
         ("Focus List & Radar", "② Trade Radar", f"{top_count} Setups"),
         ("Analyst Dossier", "③ Analyst Dossier", "Deep-Dive"),
-        ("Execution Terminal", "④ Execution Desk", "1% Risk Sizer"),
-        ("Performance Journal", "⑤ Edge Attribution", f"{active_pos} Open" if active_pos else "Closed Trades"),
+        ("Backtest Lab", "④ Backtest Lab", "Simulation"),
+        ("Execution Terminal", "⑤ Execution Desk", "1% Risk Sizer"),
+        ("Performance Journal", "⑥ Edge Attribution", f"{active_pos} Open" if active_pos else "Attribution"),
     ]
 
     st.markdown(
