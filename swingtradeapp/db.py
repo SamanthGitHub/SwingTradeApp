@@ -58,11 +58,11 @@ def _init_db(conn: sqlite3.Connection) -> None:
                 side TEXT NOT NULL,
                 entry_price REAL NOT NULL,
                 stop_price REAL NOT NULL,
-                initial_stop_price REAL NOT NULL,
+                initial_stop_price REAL,
                 target_price REAL NOT NULL,
                 target_2 REAL,
                 qty INTEGER NOT NULL,
-                initial_qty INTEGER NOT NULL,
+                initial_qty INTEGER,
                 score REAL,
                 setup TEXT,
                 entry_date TEXT NOT NULL,
@@ -105,10 +105,15 @@ def db_save_trades(trades: List[Dict[str, Any]], db_path: Path = DEFAULT_DB_PATH
         with conn:
             conn.execute("DELETE FROM trades")
             for t in trades:
-                cols = [c for c in TRADE_COLUMNS if c in t]
+                t_copy = dict(t)
+                if "initial_stop_price" not in t_copy:
+                    t_copy["initial_stop_price"] = t_copy.get("stop_price", 0.0)
+                if "initial_qty" not in t_copy:
+                    t_copy["initial_qty"] = t_copy.get("qty", 1)
+                cols = [c for c in TRADE_COLUMNS if c in t_copy]
                 placeholders = ", ".join(["?"] * len(cols))
                 col_names = ", ".join(cols)
-                values = [t[c] for c in cols]
+                values = [t_copy[c] for c in cols]
                 conn.execute(
                     f"INSERT INTO trades ({col_names}) VALUES ({placeholders})",
                     values,
@@ -122,10 +127,15 @@ def db_insert_trade(trade: Dict[str, Any], db_path: Path = DEFAULT_DB_PATH) -> i
     conn = get_db_connection(db_path)
     try:
         with conn:
-            cols = [c for c in TRADE_COLUMNS if c in trade]
+            t_copy = dict(trade)
+            if "initial_stop_price" not in t_copy:
+                t_copy["initial_stop_price"] = t_copy.get("stop_price", 0.0)
+            if "initial_qty" not in t_copy:
+                t_copy["initial_qty"] = t_copy.get("qty", 1)
+            cols = [c for c in TRADE_COLUMNS if c in t_copy]
             placeholders = ", ".join(["?"] * len(cols))
             col_names = ", ".join(cols)
-            values = [trade[c] for c in cols]
+            values = [t_copy[c] for c in cols]
             cur = conn.execute(
                 f"INSERT INTO trades ({col_names}) VALUES ({placeholders})",
                 values,
