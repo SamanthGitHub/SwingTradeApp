@@ -99,3 +99,36 @@ def test_seven_step_scorecard_grading():
     assert n_graded == 7
     assert n_pass >= 5
     assert "strong" in verdict.lower() or "pass" in verdict.lower()
+
+
+def test_active_trade_symbol_synchronization():
+    """Verify that set_active_trade properly synchronizes active_trade_symbol across widget keys and resets old brackets."""
+    import streamlit as st
+    from app import set_active_trade
+
+    # 1. Set trade with full brackets (e.g. from Focus List)
+    set_active_trade("EQT", entry=36.5, stop=34.0, target=41.5, target2=45.0, setup_name="VCP Consolidation")
+
+    assert st.session_state["active_trade_symbol"] == "EQT"
+    assert st.session_state["dossier_symbol_input"] == "EQT"
+    assert st.session_state["exec_terminal_symbol_input"] == "EQT"
+    assert st.session_state["active_symbol_for_brackets"] == "EQT"
+    assert st.session_state["active_trade_entry"] == 36.5
+    assert st.session_state["active_trade_stop"] == 34.0
+    assert st.session_state["active_trade_target"] == 41.5
+    assert st.session_state["active_trade_target2"] == 45.0
+    assert st.session_state["active_trade_setup"] == "VCP Consolidation"
+
+    # 2. Switch symbol without explicit brackets (e.g. typing in Dossier or Execution Terminal)
+    set_active_trade("TSLA")
+
+    assert st.session_state["active_trade_symbol"] == "TSLA"
+    assert st.session_state["dossier_symbol_input"] == "TSLA"
+    assert st.session_state["exec_terminal_symbol_input"] == "TSLA"
+    assert st.session_state["active_symbol_for_brackets"] == "TSLA"
+    # Ensure stale brackets from EQT were cleared so TSLA doesn't inherit them
+    assert "active_trade_entry" not in st.session_state
+    assert "active_trade_stop" not in st.session_state
+    assert "active_trade_target" not in st.session_state
+    assert "active_trade_target2" not in st.session_state
+    assert "active_trade_setup" not in st.session_state

@@ -1015,6 +1015,61 @@ def get_symbol_sector_return(symbol: str, sector_rotations: Optional[List[Dict]]
     return None
 
 
+def set_active_trade(
+    symbol: str,
+    entry: Optional[float] = None,
+    stop: Optional[float] = None,
+    target: Optional[float] = None,
+    target2: Optional[float] = None,
+    setup_name: Optional[str] = None,
+) -> None:
+    """Set the globally synchronized active symbol and bracket parameters across all workstations."""
+    sym = (symbol or "").strip().upper()
+    if not sym:
+        return
+    st.session_state["active_trade_symbol"] = sym
+    st.session_state["dossier_symbol_input"] = sym
+    st.session_state["exec_terminal_symbol_input"] = sym
+    st.session_state["_last_dossier_symbol"] = sym
+    st.session_state["_last_exec_symbol"] = sym
+    st.session_state["active_symbol_for_brackets"] = sym
+
+    if entry is not None:
+        st.session_state["active_trade_entry"] = float(entry)
+        st.session_state["exec_entry_input"] = float(entry)
+    else:
+        st.session_state.pop("active_trade_entry", None)
+        st.session_state.pop("exec_entry_input", None)
+
+    if stop is not None:
+        st.session_state["active_trade_stop"] = float(stop)
+        st.session_state["exec_stop_input"] = float(stop)
+    else:
+        st.session_state.pop("active_trade_stop", None)
+        st.session_state.pop("exec_stop_input", None)
+
+    if target is not None:
+        st.session_state["active_trade_target"] = float(target)
+        st.session_state["exec_target_input"] = float(target)
+    else:
+        st.session_state.pop("active_trade_target", None)
+        st.session_state.pop("exec_target_input", None)
+
+    if target2 is not None:
+        st.session_state["active_trade_target2"] = float(target2)
+        st.session_state["exec_target2_input"] = float(target2)
+    else:
+        st.session_state.pop("active_trade_target2", None)
+        st.session_state.pop("exec_target2_input", None)
+
+    if setup_name is not None:
+        st.session_state["active_trade_setup"] = setup_name
+        st.session_state["exec_terminal_setup_input"] = setup_name
+    else:
+        st.session_state.pop("active_trade_setup", None)
+        st.session_state.pop("exec_terminal_setup_input", None)
+
+
 @st.cache_data(ttl=600, show_spinner=False)
 def scan_setups(sample_size: int = 150) -> pd.DataFrame:
     """Scan the most-active universe for every named setup (cached 10 min).
@@ -1530,6 +1585,30 @@ def render_ticker_analysis(symbol: str, config, account_size: float,
     m[2].metric("Vol surge", f"{sig.metadata.get('vol_surge', 0):.2f}x")
     if sig.metadata.get("reasons"):
         st.write("**Signal reasons:** " + "; ".join(sig.metadata["reasons"]))
+
+    t_btn1, t_btn2 = st.columns(2)
+    with t_btn1:
+        if st.button(f"🔬 Open {symbol} in Analyst Dossier", key=f"{key_prefix}_btn_dossier_{symbol}", use_container_width=True, type="primary"):
+            set_active_trade(
+                symbol=symbol,
+                entry=float(sig.entry_price),
+                stop=float(sig.stop_price),
+                target=float(sig.target_price),
+                setup_name="Ticker Analysis",
+            )
+            st.query_params["page"] = "Analyst Dossier"
+            st.rerun()
+    with t_btn2:
+        if st.button(f"💼 Open {symbol} in Execution Desk", key=f"{key_prefix}_btn_exec_{symbol}", use_container_width=True):
+            set_active_trade(
+                symbol=symbol,
+                entry=float(sig.entry_price),
+                stop=float(sig.stop_price),
+                target=float(sig.target_price),
+                setup_name="Ticker Analysis",
+            )
+            st.query_params["page"] = "Execution Terminal"
+            st.rerun()
 
     st.markdown(f"#### 📰 News for {symbol}")
     render_ticker_news(symbol, config)
@@ -2561,6 +2640,16 @@ def run_dashboard() -> None:
     _cur_regime = get_regime_read()
     ui.render_header(regime=_cur_regime)
 
+    # URL param synchronization for ticker/symbol
+    try:
+        url_sym = st.query_params.get("symbol") or st.query_params.get("ticker")
+        if url_sym:
+            url_clean = url_sym.strip().upper()
+            if url_clean and url_clean != st.session_state.get("active_trade_symbol"):
+                set_active_trade(url_clean)
+    except Exception:
+        pass
+
     # On hosted deploys (e.g. Streamlit Community Cloud) secrets live in st.secrets, but the config
     # reads os.environ — copy them across so ALPACA_*/cost overrides take effect. No-op locally /
     # when no secrets are defined, so the app stays in offline mode.
@@ -2755,17 +2844,24 @@ def run_dashboard() -> None:
         st.header("🔬 Institutional Analyst Dossier & Research Thesis")
         st.caption("Deep-dive single-stock equity research: Multi-paragraph thesis memorandum, 7-step institutional grading, whale footprint, and catalyst calendar.")
 
+        # Sync widget state if active_trade_symbol was updated by another screen or button
+        cur_active = st.session_state.get("active_trade_symbol")
+        if cur_active and st.session_state.get("_last_dossier_symbol") != cur_active:
+            st.session_state["dossier_symbol_input"] = cur_active
+            st.session_state["_last_dossier_symbol"] = cur_active
+
+        default_tkr = cur_active or "NVDA"
         d_col1, d_col2 = st.columns([1, 2])
         with d_col1:
-            default_tkr = st.session_state.get("active_trade_symbol", "NVDA")
             dossier_symbol = st.text_input(
                 "Stock Ticker",
-                value=default_tkr,
+                value=st.session_state.get("dossier_symbol_input", default_tkr),
                 key="dossier_symbol_input",
-                placeholder="e.g. NVDA, AAPL, TSLA",
+                placeholder="e.g. NVDA, AAPL, TSLA, EQT",
             ).strip().upper()
-            if dossier_symbol:
-                st.session_state["active_trade_symbol"] = dossier_symbol
+            if dossier_symbol and dossier_symbol != cur_active:
+                set_active_trade(dossier_symbol)
+                st.rerun()
         with d_col2:
             st.write("")
             st.caption(f"Synthesizing institutional research dossier and deterministic thesis memorandum for **{dossier_symbol}**.")
@@ -2976,12 +3072,14 @@ def run_dashboard() -> None:
                 with c_exec2:
                     st.write("")
                     if st.button("👉 Sizer & Execution Desk 💼", type="primary", use_container_width=True, key="btn_dossier_to_exec"):
-                        st.session_state["active_trade_symbol"] = dossier_symbol
-                        st.session_state["active_trade_entry"] = e_lvl
-                        st.session_state["active_trade_stop"] = s_lvl
-                        st.session_state["active_trade_target"] = t1_lvl
-                        st.session_state["active_trade_target2"] = t2_lvl
-                        st.session_state["active_trade_setup"] = setup_name
+                        set_active_trade(
+                            symbol=dossier_symbol,
+                            entry=e_lvl,
+                            stop=s_lvl,
+                            target=t1_lvl,
+                            target2=t2_lvl,
+                            setup_name=setup_name,
+                        )
                         st.query_params["page"] = "Execution Terminal"
                         st.rerun()
 
@@ -2990,14 +3088,23 @@ def run_dashboard() -> None:
         st.header("💼 Trade Execution Terminal & 1% Risk Sizer")
         st.caption("Institutional trade workstation: Exact position sizing, asymmetric brackets, and 1-click execution.")
 
+        cur_active = st.session_state.get("active_trade_symbol")
+        if cur_active and st.session_state.get("_last_exec_symbol") != cur_active:
+            st.session_state["exec_terminal_symbol_input"] = cur_active
+            st.session_state["_last_exec_symbol"] = cur_active
+
+        default_tkr = cur_active or "NVDA"
         t_col1, t_col2 = st.columns([1, 2])
         with t_col1:
             exec_symbol = st.text_input(
                 "Stock Ticker",
-                value=st.session_state.get("active_trade_symbol", "NVDA"),
+                value=st.session_state.get("exec_terminal_symbol_input", default_tkr),
                 key="exec_terminal_symbol_input",
+                placeholder="e.g. NVDA, AAPL, TSLA, EQT",
             ).strip().upper()
-            st.session_state["active_trade_symbol"] = exec_symbol
+            if exec_symbol and exec_symbol != cur_active:
+                set_active_trade(exec_symbol)
+                st.rerun()
         with t_col2:
             setup_options = [
                 "VCP Consolidation",
@@ -3028,12 +3135,26 @@ def run_dashboard() -> None:
             latest_p = float(closes[-1])
             atr_val = (max(highs[-14:]) - min(lows[-14:])) / 14.0
 
-            default_entry = float(st.session_state.get("active_trade_entry", round(latest_p, 2)))
-            default_stop = float(st.session_state.get("active_trade_stop", round(latest_p - 1.5 * atr_val, 2)))
-            if default_stop >= default_entry:
-                default_stop = round(default_entry * 0.95, 2)
-            default_target = float(st.session_state.get("active_trade_target", round(default_entry + 2.0 * (default_entry - default_stop), 2)))
-            default_target2 = float(st.session_state.get("active_trade_target2", round(default_entry + 3.5 * (default_entry - default_stop), 2)))
+            # If brackets don't match the current symbol, recalculate fresh defaults
+            if st.session_state.get("active_symbol_for_brackets") != exec_symbol:
+                default_entry = round(latest_p, 2)
+                default_stop = round(max(0.01, latest_p - 1.5 * atr_val), 2)
+                if default_stop >= default_entry:
+                    default_stop = round(default_entry * 0.95, 2)
+                default_target = round(default_entry + 2.0 * (default_entry - default_stop), 2)
+                default_target2 = round(default_entry + 3.5 * (default_entry - default_stop), 2)
+                st.session_state["exec_entry_input"] = default_entry
+                st.session_state["exec_stop_input"] = default_stop
+                st.session_state["exec_target_input"] = default_target
+                st.session_state["exec_target2_input"] = default_target2
+                st.session_state["active_symbol_for_brackets"] = exec_symbol
+            else:
+                default_entry = float(st.session_state.get("active_trade_entry", round(latest_p, 2)))
+                default_stop = float(st.session_state.get("active_trade_stop", round(latest_p - 1.5 * atr_val, 2)))
+                if default_stop >= default_entry:
+                    default_stop = round(default_entry * 0.95, 2)
+                default_target = float(st.session_state.get("active_trade_target", round(default_entry + 2.0 * (default_entry - default_stop), 2)))
+                default_target2 = float(st.session_state.get("active_trade_target2", round(default_entry + 3.5 * (default_entry - default_stop), 2)))
 
             chart_col, calc_col = st.columns([3, 2])
             with chart_col:
@@ -3288,7 +3409,20 @@ def run_dashboard() -> None:
                                 save_journal(journal)
                                 st.rerun()
                         else:
-                            with st.expander(f"Manage #{t_id} {sym} (Manual Exit)"):
+                            with st.expander(f"Manage #{t_id} {sym} (Research & Manual Exit)"):
+                                op_c1, op_c2 = st.columns(2)
+                                with op_c1:
+                                    if st.button(f"🔬 Open {sym} in Analyst Dossier", key=f"btn_open_pos_dossier_{t_id}", use_container_width=True):
+                                        set_active_trade(sym, entry=entry_p, stop=stop_p, target=target_1, target2=target_2, setup_name=setup_lbl)
+                                        st.query_params["page"] = "Analyst Dossier"
+                                        st.rerun()
+                                with op_c2:
+                                    if st.button(f"💼 Open {sym} in Execution Desk", key=f"btn_open_pos_exec_{t_id}", use_container_width=True):
+                                        set_active_trade(sym, entry=entry_p, stop=stop_p, target=target_1, target2=target_2, setup_name=setup_lbl)
+                                        st.query_params["page"] = "Execution Terminal"
+                                        st.rerun()
+
+                                st.markdown("##### Manual Position Close:")
                                 m_col1, m_col2, m_col3 = st.columns(3)
                                 with m_col1:
                                     m_exit_p = st.number_input(f"Exit Price ($)", value=cur_price, step=0.1, key=f"m_exit_price_{t_id}")
@@ -3473,6 +3607,16 @@ def run_dashboard() -> None:
         else:
             top_confluence = []
 
+        if top_confluence and "active_trade_symbol" not in st.session_state:
+            set_active_trade(
+                symbol=top_confluence[0].symbol,
+                entry=top_confluence[0].entry,
+                stop=top_confluence[0].stop,
+                target=top_confluence[0].target_1,
+                target2=top_confluence[0].target_2,
+                setup_name=top_confluence[0].setup_name,
+            )
+
         if not top_confluence:
             st.info("No setups cleared the strict R:R and score filters today. Widen your universe in the screener below or wait for cleaner trend consolidation.")
         else:
@@ -3513,21 +3657,25 @@ def run_dashboard() -> None:
                     with s_col4:
                         st.write("")
                         if st.button(f"🔬 Dossier Thesis", key=f"focus_dossier_btn_{conf.symbol}", use_container_width=True, type="primary"):
-                            st.session_state["active_trade_symbol"] = conf.symbol
-                            st.session_state["active_trade_entry"] = float(conf.entry)
-                            st.session_state["active_trade_stop"] = float(conf.stop)
-                            st.session_state["active_trade_target"] = float(conf.target_1)
-                            st.session_state["active_trade_target2"] = float(conf.target_2)
-                            st.session_state["active_trade_setup"] = conf.setup_name
+                            set_active_trade(
+                                symbol=conf.symbol,
+                                entry=float(conf.entry),
+                                stop=float(conf.stop),
+                                target=float(conf.target_1),
+                                target2=float(conf.target_2),
+                                setup_name=conf.setup_name,
+                            )
                             st.query_params["page"] = "Analyst Dossier"
                             st.rerun()
                         if st.button(f"⚡ Quick Trade 💼", key=f"focus_trade_btn_{conf.symbol}", use_container_width=True):
-                            st.session_state["active_trade_symbol"] = conf.symbol
-                            st.session_state["active_trade_entry"] = float(conf.entry)
-                            st.session_state["active_trade_stop"] = float(conf.stop)
-                            st.session_state["active_trade_target"] = float(conf.target_1)
-                            st.session_state["active_trade_target2"] = float(conf.target_2)
-                            st.session_state["active_trade_setup"] = conf.setup_name
+                            set_active_trade(
+                                symbol=conf.symbol,
+                                entry=float(conf.entry),
+                                stop=float(conf.stop),
+                                target=float(conf.target_1),
+                                target2=float(conf.target_2),
+                                setup_name=conf.setup_name,
+                            )
                             st.query_params["page"] = "Execution Terminal"
                             st.rerun()
                     st.divider()
@@ -3853,6 +4001,32 @@ def run_dashboard() -> None:
                     render_forecast_panel(selected, config, entry=row["entry"], stop=row["stop"],
                                           key_prefix="drill")
 
+                    # One-click navigation to Dossier & Execution Terminal
+                    st.markdown(f"**Take Action on {selected}:**")
+                    sd_col1, sd_col2 = st.columns(2)
+                    with sd_col1:
+                        if st.button(f"🔬 Open {selected} in Analyst Dossier", key=f"drill_btn_dossier_{selected}", use_container_width=True, type="primary"):
+                            set_active_trade(
+                                symbol=selected,
+                                entry=float(row["entry"]),
+                                stop=float(row["stop"]),
+                                target=float(row["target"]),
+                                setup_name=row.get("reasons", "Screened Setup"),
+                            )
+                            st.query_params["page"] = "Analyst Dossier"
+                            st.rerun()
+                    with sd_col2:
+                        if st.button(f"💼 Open {selected} in Execution Desk", key=f"drill_btn_exec_{selected}", use_container_width=True):
+                            set_active_trade(
+                                symbol=selected,
+                                entry=float(row["entry"]),
+                                stop=float(row["stop"]),
+                                target=float(row["target"]),
+                                setup_name=row.get("reasons", "Screened Setup"),
+                            )
+                            st.query_params["page"] = "Execution Terminal"
+                            st.rerun()
+
                     # One-click log to journal
                     st.markdown("**Log this trade:**")
                     j1, j2, j3 = st.columns(3)
@@ -3892,7 +4066,8 @@ def run_dashboard() -> None:
             bl_mode = st.radio("Scope", ["Single symbol", "Universe sample"], index=1)
 
         if bl_mode == "Single symbol":
-            bl_sym = st.text_input("Symbol", "AAPL").strip().upper()
+            bl_default = st.session_state.get("active_trade_symbol", "AAPL")
+            bl_sym = st.text_input("Symbol", bl_default, key="bt_lab_symbol").strip().upper()
             bl_symbols = [bl_sym] if bl_sym else []
         else:
             bl_k = st.slider("Sample size (most-active names)", 10, 120, 40, 10)
