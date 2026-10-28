@@ -7,7 +7,7 @@ import time
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 import numpy as np
 import pandas as pd
@@ -1015,6 +1015,23 @@ def get_symbol_sector_return(symbol: str, sector_rotations: Optional[List[Dict]]
     return None
 
 
+def _safe_set_widget_key(key: str, val: Any) -> None:
+    """Safely set a widget key in session_state, catching StreamlitWidgetAlreadyInstantiatedError if already rendered."""
+    if st.session_state.get(key) != val:
+        try:
+            st.session_state[key] = val
+        except Exception:
+            pass
+
+
+def _safe_pop_widget_key(key: str) -> None:
+    """Safely pop a widget key from session_state, catching errors if already instantiated."""
+    try:
+        st.session_state.pop(key, None)
+    except Exception:
+        pass
+
+
 def set_active_trade(
     symbol: str,
     entry: Optional[float] = None,
@@ -1028,46 +1045,46 @@ def set_active_trade(
     if not sym:
         return
     st.session_state["active_trade_symbol"] = sym
-    st.session_state["dossier_symbol_input"] = sym
-    st.session_state["exec_terminal_symbol_input"] = sym
+    _safe_set_widget_key("dossier_symbol_input", sym)
+    _safe_set_widget_key("exec_terminal_symbol_input", sym)
     st.session_state["_last_dossier_symbol"] = sym
     st.session_state["_last_exec_symbol"] = sym
     st.session_state["active_symbol_for_brackets"] = sym
 
     if entry is not None:
         st.session_state["active_trade_entry"] = float(entry)
-        st.session_state["exec_entry_input"] = float(entry)
+        _safe_set_widget_key("exec_entry_input", float(entry))
     else:
         st.session_state.pop("active_trade_entry", None)
-        st.session_state.pop("exec_entry_input", None)
+        _safe_pop_widget_key("exec_entry_input")
 
     if stop is not None:
         st.session_state["active_trade_stop"] = float(stop)
-        st.session_state["exec_stop_input"] = float(stop)
+        _safe_set_widget_key("exec_stop_input", float(stop))
     else:
         st.session_state.pop("active_trade_stop", None)
-        st.session_state.pop("exec_stop_input", None)
+        _safe_pop_widget_key("exec_stop_input")
 
     if target is not None:
         st.session_state["active_trade_target"] = float(target)
-        st.session_state["exec_target_input"] = float(target)
+        _safe_set_widget_key("exec_target_input", float(target))
     else:
         st.session_state.pop("active_trade_target", None)
-        st.session_state.pop("exec_target_input", None)
+        _safe_pop_widget_key("exec_target_input")
 
     if target2 is not None:
         st.session_state["active_trade_target2"] = float(target2)
-        st.session_state["exec_target2_input"] = float(target2)
+        _safe_set_widget_key("exec_target2_input", float(target2))
     else:
         st.session_state.pop("active_trade_target2", None)
-        st.session_state.pop("exec_target2_input", None)
+        _safe_pop_widget_key("exec_target2_input")
 
     if setup_name is not None:
         st.session_state["active_trade_setup"] = setup_name
-        st.session_state["exec_terminal_setup_input"] = setup_name
+        _safe_set_widget_key("exec_terminal_setup_input", setup_name)
     else:
         st.session_state.pop("active_trade_setup", None)
-        st.session_state.pop("exec_terminal_setup_input", None)
+        _safe_pop_widget_key("exec_terminal_setup_input")
 
 
 @st.cache_data(ttl=600, show_spinner=False)
@@ -2847,17 +2864,23 @@ def run_dashboard() -> None:
         # Sync widget state if active_trade_symbol was updated by another screen or button
         cur_active = st.session_state.get("active_trade_symbol")
         if cur_active and st.session_state.get("_last_dossier_symbol") != cur_active:
-            st.session_state["dossier_symbol_input"] = cur_active
+            _safe_set_widget_key("dossier_symbol_input", cur_active)
             st.session_state["_last_dossier_symbol"] = cur_active
 
         default_tkr = cur_active or "NVDA"
         d_col1, d_col2 = st.columns([1, 2])
         with d_col1:
+            def _on_dossier_sym_change():
+                typed = st.session_state.get("dossier_symbol_input", "").strip().upper()
+                if typed and typed != st.session_state.get("active_trade_symbol"):
+                    set_active_trade(typed)
+
             dossier_symbol = st.text_input(
                 "Stock Ticker",
                 value=st.session_state.get("dossier_symbol_input", default_tkr),
                 key="dossier_symbol_input",
                 placeholder="e.g. NVDA, AAPL, TSLA, EQT",
+                on_change=_on_dossier_sym_change,
             ).strip().upper()
             if dossier_symbol and dossier_symbol != cur_active:
                 set_active_trade(dossier_symbol)
@@ -3090,17 +3113,23 @@ def run_dashboard() -> None:
 
         cur_active = st.session_state.get("active_trade_symbol")
         if cur_active and st.session_state.get("_last_exec_symbol") != cur_active:
-            st.session_state["exec_terminal_symbol_input"] = cur_active
+            _safe_set_widget_key("exec_terminal_symbol_input", cur_active)
             st.session_state["_last_exec_symbol"] = cur_active
 
         default_tkr = cur_active or "NVDA"
         t_col1, t_col2 = st.columns([1, 2])
         with t_col1:
+            def _on_exec_sym_change():
+                typed = st.session_state.get("exec_terminal_symbol_input", "").strip().upper()
+                if typed and typed != st.session_state.get("active_trade_symbol"):
+                    set_active_trade(typed)
+
             exec_symbol = st.text_input(
                 "Stock Ticker",
                 value=st.session_state.get("exec_terminal_symbol_input", default_tkr),
                 key="exec_terminal_symbol_input",
                 placeholder="e.g. NVDA, AAPL, TSLA, EQT",
+                on_change=_on_exec_sym_change,
             ).strip().upper()
             if exec_symbol and exec_symbol != cur_active:
                 set_active_trade(exec_symbol)
@@ -3143,10 +3172,10 @@ def run_dashboard() -> None:
                     default_stop = round(default_entry * 0.95, 2)
                 default_target = round(default_entry + 2.0 * (default_entry - default_stop), 2)
                 default_target2 = round(default_entry + 3.5 * (default_entry - default_stop), 2)
-                st.session_state["exec_entry_input"] = default_entry
-                st.session_state["exec_stop_input"] = default_stop
-                st.session_state["exec_target_input"] = default_target
-                st.session_state["exec_target2_input"] = default_target2
+                _safe_set_widget_key("exec_entry_input", default_entry)
+                _safe_set_widget_key("exec_stop_input", default_stop)
+                _safe_set_widget_key("exec_target_input", default_target)
+                _safe_set_widget_key("exec_target2_input", default_target2)
                 st.session_state["active_symbol_for_brackets"] = exec_symbol
             else:
                 default_entry = float(st.session_state.get("active_trade_entry", round(latest_p, 2)))
