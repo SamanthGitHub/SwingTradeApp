@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from .jsonstore import atomic_write_json, read_json
+from .db import DEFAULT_DB_PATH, db_load_trades, db_save_trades
 
 logger = logging.getLogger(__name__)
 
@@ -22,13 +23,32 @@ TRADE_JOURNAL_PATH = Path(".data/trade_journal.json")
 
 
 def load_journal(path: Path = TRADE_JOURNAL_PATH) -> List[Dict[str, Any]]:
-    """Load trades from persistent JSON store."""
+    """Load trades from persistent SQLite store (with seamless JSON fallback/migration)."""
+    if path == TRADE_JOURNAL_PATH or str(path).endswith(".db"):
+        db_file = DEFAULT_DB_PATH if path == TRADE_JOURNAL_PATH else path
+        if db_file.exists():
+            trades = db_load_trades(db_file)
+            if trades:
+                return trades
+        # Fallback to JSON if SQLite DB doesn't have trades yet (auto-migration)
+        if TRADE_JOURNAL_PATH.exists():
+            json_trades = read_json(TRADE_JOURNAL_PATH, default=[])
+            if json_trades:
+                db_save_trades(json_trades, DEFAULT_DB_PATH)
+                return json_trades
+        return []
     return read_json(path, default=[])
 
 
 def save_journal(trades: List[Dict[str, Any]], path: Path = TRADE_JOURNAL_PATH) -> None:
-    """Atomically write trades to persistent JSON store."""
-    atomic_write_json(path, trades)
+    """Atomically write trades to persistent SQLite database and keep JSON backup synced."""
+    if path == TRADE_JOURNAL_PATH or str(path).endswith(".db"):
+        db_file = DEFAULT_DB_PATH if path == TRADE_JOURNAL_PATH else path
+        db_save_trades(trades, db_file)
+        if path == TRADE_JOURNAL_PATH:
+            atomic_write_json(TRADE_JOURNAL_PATH, trades)
+    else:
+        atomic_write_json(path, trades)
 
 
 def add_trade(

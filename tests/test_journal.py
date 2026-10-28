@@ -122,3 +122,19 @@ def test_journal_json_persistence():
         assert len(loaded) == 1
         assert loaded[0]["symbol"] == "MSFT"
 
+
+
+def test_journal_sqlite_persistence():
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_db = Path(tmpdir) / "test_trades.db"
+        trades = []
+        add_trade(trades, "NVDA", "long", 125.0, 118.0, 139.0, 50, setup_name="VCP Consolidation")
+        add_trade(trades, "EQT", "long", 36.0, 34.0, 40.0, 100, setup_name="20 EMA Pullback")
+        save_journal(trades, path=tmp_db)
+
+        loaded = load_journal(path=tmp_db)
+        assert len(loaded) == 2
+        assert loaded[0]["symbol"] == "NVDA"
+        assert loaded[1]["symbol"] == "EQT"
+        assert loaded[0]["setup"] == "VCP Consolidation"
+        assert loaded[1]["setup"] == "20 EMA Pullback"
